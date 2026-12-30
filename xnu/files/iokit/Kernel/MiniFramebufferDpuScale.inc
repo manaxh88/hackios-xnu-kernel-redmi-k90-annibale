@@ -67,7 +67,9 @@ dpu_scale_enabled(void)
 #define FLIP_QSEED3_OP_FILTER_BIL       (3u << 16)
 #define FLIP_QSEED3_OP_ALPHA_BIL        (1u << 29)
 #define FLIP_QSEED3_OP_BLEND_CFG        (1u << 31)
-#define FLIP_QSEED3_PRELOAD_QSEED4      ((4u << 0) | (2u << 8) | (4u << 16) | (2u << 24))
+/* SM8750 QSEED3LITE v3.4 (0x3004) shows a center vertical seam on dual-VIG scanout at
+ * h_preload=4 (worse at 0), eliminated at h_preload=8 with no clipping or horizontal tearing. */
+#define FLIP_QSEED3_PRELOAD_QSEED4      ((8u << 0) | (2u << 8) | (8u << 16) | (2u << 24))
 #define FLIP_DPU_SCALE_SLOT_BYTES       0x1000000u      /* 16 MiB per A/B slot inside 43 MiB splash_region */
 #define FLIP_FOURCC_BGRA                0x42475241u     /* 'BGRA' */
 #define FLIP_FOURCC_L10R                0x6c313072u     /* 'l10r' (BGR10A2Unorm) */
