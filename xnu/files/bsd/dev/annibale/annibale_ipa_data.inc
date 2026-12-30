@@ -23,7 +23,7 @@
 #define IPA_RX_BUF_COUNT        8u
 #define IPA_RX_BUF_STRIDE       0x840u          /* 2112: 64-byte aligned, fits 2048B WDA aggr + 64B status headroom */
 #define IPA_RX_BUF_CAP          IPA_RX_BUF_STRIDE
-#define IPA_TX_BUF_COUNT        16u
+#define IPA_TX_BUF_COUNT        30u
 #define IPA_TX_BUF_CAP          (IPA_FRAME_MAX + QMAP_HDR_LEN + 4u)
 #define IPA_TX_BUF_STRIDE       0x840u
 
