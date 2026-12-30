@@ -25,14 +25,21 @@ jobs:
         with:
           path: hackios-xnu-kernel
 
-      - name: Install build prerequisites (gmake)
+      - name: Install build prerequisites (gmake & nproc)
         run: |
           if ! command -v gmake >/dev/null 2>&1; then
             brew install make
           fi
+          if ! command -v nproc >/dev/null 2>&1; then
+            mkdir -p "$RUNNER_TEMP/bin"
+            printf '#!/bin/sh\nsysctl -n hw.ncpu\n' > "$RUNNER_TEMP/bin/nproc"
+            chmod +x "$RUNNER_TEMP/bin/nproc"
+            echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          fi
           gmake --version | head -n 2
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
+          sysctl -n hw.ncpu
           df -h
 
       - name: Cache xnu-deps (sources & SDK/ath12k)
