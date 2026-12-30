@@ -106,8 +106,8 @@ SYSCTL_PROC(_kern_annibale, OID_AUTO, cpufreq_boost, CTLTYPE_INT | CTLFLAG_RW | 
 #define OFF_TICK_MS             1000     /* ... with the panel off, while every core is under OFF_BUSY thousandths busy */
 #define OFF_BUSY                300
 #define DOWN_MS                 200
-#define BOOST_MS                300
-#define BOOST_MHZ               1500            /* cpufreq_boost=N; a frame that needs more than this gets the rush clock */
+#define BOOST_MS                500
+#define BOOST_MHZ               2000            /* cpufreq_boost=N; a frame that needs more than this gets the rush clock */
 #define MEASURE_MS              40              /* the shortest stretch the load is taken over */
 #define RUSH_TICK_MS            4               /* the governor's tick while a frame rushes */
 #define RUSH_HOLD_MS            20              /* brief hold after a rushing frame so back-to-back heavy frames do not sawtooth */
@@ -170,6 +170,7 @@ static uint64_t fp_work_until;
 static uint64_t wi_frame_at[4][2];
 static bool governing;
 static uint32_t boost_mhz = BOOST_MHZ;
+static uint32_t park_touch_enabled = 1; /* boot-arg cpufreq_park_touch=0 to disable immediate touch unpark */
 static uint8_t batt_thermal_state;      /* 0: normal, 1: >=42 C (cap at boost), 2: >=45 C (cap at level 0) */
 
 /* domain N is cluster N, whose sensors are tsens_groups[N]; levels slowest first */
@@ -522,13 +523,15 @@ governor_thread(void *arg __unused, wait_result_t wr __unused)
 		} else {
 			park_launch_sync(now);
 		}
+		uint64_t touched = os_atomic_load(&touch_at, relaxed);
+		bool touch_boost = touched != 0 && now >= touched && now - touched < boost_abs;
+		park_touch_sync(park_touch_enabled != 0 && touch_boost, now);
 		uint32_t ui_q = os_atomic_xchg(&ui_quantum_expiries, 0, relaxed);
 		bool wi_boost = now < os_atomic_load(&wi_boost_until, relaxed);
 		bool overrun_boost = now < os_atomic_load(&wi_overrun_until, relaxed) || ui_q >= 2;
 		bool fingerprint = now < os_atomic_load(&fp_work_until, relaxed);
 		bool rush = now < os_atomic_load(&wi_rush_until, relaxed) || fingerprint;
-		uint64_t touched = os_atomic_load(&touch_at, relaxed);
-		uint32_t boosts = (touched != 0 && now - touched < boost_abs ? 1 : 0) |
+		uint32_t boosts = (touch_boost ? 1 : 0) |
 		    (wi_boost ? 2 : 0) | (overrun_boost || rush ? 4 : 0) | (fingerprint ? 8 : 0);
 
 		/* Sample all three TSENS groups on the same `now` and publish the read-only thermal snapshot. */
@@ -817,6 +820,7 @@ annibale_cpufreq_init(void)
 	tell("cpufreq: %s; SCMI channel status %#x; a chain of adds at %u MHz on core %#llx\n", line, scmi_shmem[SHMEM_STATUS / 4],
 	    chain_mhz(), __builtin_arm_rsr64("MPIDR_EL1") & 0xffffff);
 	PE_parse_boot_argn("cpufreq_boost", &boost_mhz, sizeof(boost_mhz));
+	PE_parse_boot_argn("cpufreq_park_touch", &park_touch_enabled, sizeof(park_touch_enabled));
 	words = 1;
 	status = scmi_call(PERF_VERSION, NULL, 0, out, &words);
 	if (status != 0 || words < 1) {

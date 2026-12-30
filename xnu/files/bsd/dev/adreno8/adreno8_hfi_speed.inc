@@ -22,7 +22,7 @@
 #include "adreno8_governor.h"
 
 #define SPEED_REST_NS           1000000000ull
-#define SPEED_TICK_NS           100000000ull
+#define SPEED_TICK_NS           50000000ull
 #define SPEED_UP_PERMILLE       200
 #define SPEED_TARGET_PERMILLE   600
 #define SPEED_DOWN_PERMILLE     100
@@ -41,8 +41,8 @@
 #define SPEED_HURRY_NS          5000000000ull
 #define SPEED_VOTE_BACKOFF_NS   50000000ull
 
-uint32_t adreno8_speed_floor = 1, adreno8_touch_ms = 300;
-uint32_t adreno8_touch_speed = 6, adreno8_target = SPEED_TARGET_PERMILLE;
+uint32_t adreno8_speed_floor = 1, adreno8_touch_ms = 500;
+uint32_t adreno8_touch_speed = 8, adreno8_target = SPEED_TARGET_PERMILLE;
 uint32_t adreno8_hurry_speed = 10, adreno8_hurries, adreno8_governor = 1;
 static uint64_t adreno8_hurried;                /* when the display last asked for it; 0: never */
 static uint32_t adreno8_speed_limit, adreno8_speed_cool_ticks, adreno8_speed_cap, adreno8_speed_vote_fails;

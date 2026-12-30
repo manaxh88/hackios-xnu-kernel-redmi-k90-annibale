@@ -124,6 +124,33 @@ park_launch_sync(uint64_t now)
 	}
 }
 
+/*
+ * Immediately unpark cluster 1 (non-evicting: park.medium | park.fast) while a touch boost is
+ * active so swipe bursts do not wait PARK_OUT_WINDOWS (80-100 ms) for fast cores. Thermal/battery
+ * blocks strictly win, and re-parking back to park.medium still happens after PARK_BACK_MS idle.
+ */
+static void
+park_touch_sync(bool touch_active, uint64_t now)
+{
+	uint32_t all_cores = park.fast | park.medium;
+
+	if (!touch_active || !park_enabled || park.fast == 0 || park.medium == 0 || park_is_fast_blocked()) {
+		return;
+	}
+	if ((park.now & park.fast) == 0) {
+		park.now = all_cores;
+		park.managed = true;
+		park.heavy = 0;
+		park.light_since = 0;
+		park.outs++;
+		park.out_at = now;
+		sched_perfcontrol_update_recommended_cores(all_cores);
+		annibale_tl("tl: park %#x\n", all_cores);
+	} else {
+		park.light_since = 0;
+	}
+}
+
 /* After a measurement: each processor's thousandths busy, and what the busiest of either cluster needs. */
 static void
 park_measure(const uint32_t busy[MAX_CORES], const uint32_t need_khz[PERF_DOMAINS], uint64_t now)
