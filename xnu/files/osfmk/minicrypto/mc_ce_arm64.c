@@ -645,8 +645,17 @@ mc_ce_sha512_compress(uint64_t state[8], size_t nblocks, const void *in)
 			uint64_t xy[8] = { f, g, d, e, c, 0, a, b };
 			uint64_t t1[2], a_new[2];
 
+			/*
+			 * Preserve q0..q4 explicitly in KERNEL builds because clang may
+			 * auto-vectorize the surrounding C loop using v0..v6 when v*
+			 * clobbers are omitted.
+			 */
 			__asm__ volatile(
 				".arch armv8-a+crypto+sha3\n\t"
+				"sub sp, sp, #80\n\t"
+				"stp q0, q1, [sp, #0]\n\t"
+				"stp q2, q3, [sp, #32]\n\t"
+				"str q4, [sp, #64]\n\t"
 				"ldp q0, q1, [%1]\n\t"
 				"ldr q2, [%0]\n\t"
 				"sha512h q2, q0, v1.2d\n\t"
@@ -654,6 +663,10 @@ mc_ce_sha512_compress(uint64_t state[8], size_t nblocks, const void *in)
 				"ldp q3, q4, [%1, #32]\n\t"
 				"sha512h2 q2, q3, v4.2d\n\t"
 				"str q2, [%3]\n\t"
+				"ldp q0, q1, [sp, #0]\n\t"
+				"ldp q2, q3, [sp, #32]\n\t"
+				"ldr q4, [sp, #64]\n\t"
+				"add sp, sp, #80\n\t"
 				:: "r"(w_in), "r"(xy), "r"(t1), "r"(a_new)
 #ifdef KERNEL
 				: "memory"
