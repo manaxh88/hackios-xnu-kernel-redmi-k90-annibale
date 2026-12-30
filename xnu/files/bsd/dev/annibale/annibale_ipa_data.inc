@@ -11,7 +11,7 @@
  */
 
 #define IPA_GSI_REG_SIZE        0x000fc000ULL
-#define IPA_GSI_RING_MEM_SIZE   0x00020000u     /* shared event ring + TX/RX/CMD rings + pools */
+#define IPA_GSI_RING_MEM_SIZE   0x00028000u     /* shared event ring + TX/RX/CMD/LAN rings + pools (160 KiB) */
 #define IPA_GSI_EVT_RING_LEN    0x00001000u
 #define IPA_GSI_XFER_RING_LEN   0x00004000u
 #define IPA_GSI_WAN_EVT_RING    0u              /* first free AP ring; MHI rings 9..11 avoided */

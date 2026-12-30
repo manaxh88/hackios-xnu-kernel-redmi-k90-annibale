@@ -1,10 +1,10 @@
 /* IPA 5.5 APPS_LAN_CONS (EP 17) and APPS_CMD_PROD share EE0 event ring 1.
  * The modem worker owns both cursors under ipa_bringup_lock. The IRQ only wakes it.
- * This tail of the 128 KiB arena is disjoint from the WAN rings, pools and command images. */
-#define IPA_LAN_RING_OFF       0x18400u
+ * This tail of the 160 KiB arena is disjoint from the WAN rings, pools and command images. */
+#define IPA_LAN_RING_OFF       0x20400u
 #define IPA_LAN_RING_LEN       0x00400u
-#define IPA_LAN_EVENT_OFF      0x19000u
-#define IPA_LAN_POOL_OFF       0x1a000u
+#define IPA_LAN_EVENT_OFF      0x21000u
+#define IPA_LAN_POOL_OFF       0x22000u
 #define IPA_LAN_BUF_SIZE       8192u    /* IPA_GENERIC_RX_BUFF_BASE_SZ */
 #define IPA_LAN_BUF_COUNT      3u
 #define IPA_LAN_STATUS_SIZE    32u      /* ipa_gen_pkt_status_hw_v5_5 */
