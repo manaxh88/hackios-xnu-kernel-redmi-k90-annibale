@@ -19,6 +19,18 @@ static TUNABLE(uint32_t, gDpuScale, "fb_dpu_scale", 0);
  * hardware cannot take, so it turns this on with it.
  */
 static TUNABLE(uint32_t, gFbDirect, "fb_direct", 1);
+/*
+ * Plan A seam fix: symmetric source overlap across the dual-VIG split (vig0 right margin +
+ * vig1 left margin with S5.15 init_phase_x compensation), so QSEED3LITE never clamps at the
+ * artificial pipe boundary. Set fb_seam_ov=0 to restore v0.3.13 baseline without rebuilding.
+ */
+static TUNABLE(uint32_t, gFbSeamOv, "fb_seam_ov", 4);
+static TUNABLE(uint32_t, gFbSeamPreload, "fb_seam_preload", 4);
+static TUNABLE(uint32_t, gFbSeamFilter, "fb_seam_filter", 3);
+#else
+static uint32_t gFbSeamOv = 0;
+static uint32_t gFbSeamPreload = 4;
+static uint32_t gFbSeamFilter = 3;
 #endif
 
 static inline bool
@@ -238,14 +250,33 @@ dpu_scale_plan(uint32_t src_w, uint32_t src_h, uint32_t dst_w0, uint32_t dst_w1,
 	 * Share split_x only when that tap reaches split_x (e.g. odd source width 1205 -> split 602). */
 	int64_t last_left = (int64_t) (dst_w0 - 1u) * (int64_t) step_h;
 	uint32_t last_tap = (uint32_t) ((last_left + FLIP_QSEED3_PHASE_UNIT - 1) >> FLIP_QSEED3_PHASE_SHIFT);
+	bool scale_enable = (src_w != dst_w || src_h != dst_h);
+	uint32_t ov = scale_enable ? (gFbSeamOv > 16u ? 16u : gFbSeamOv) : 0u;
 	uint32_t left_w = split_x + (last_tap >= split_x ? (last_tap - split_x + 1u) : 0u);
+	uint32_t right_x = split_x;
+
+	if (ov > 0u) {
+		if (left_w < split_x + ov) {
+			left_w = split_x + ov;
+		}
+		if (ov < split_x) {
+			uint32_t shifted = init_x1_s515 + (ov << FLIP_QSEED3_PHASE_INIT_SHIFT);
+			if (shifted <= 0x0fffffu) {
+				right_x = split_x - ov;
+				init_x1_s515 = shifted;
+			}
+		}
+	}
 	if (left_w > src_w) {
 		left_w = src_w;
 	}
+	uint32_t h_preload = (gFbSeamPreload <= 15u) ? gFbSeamPreload : 4u;
+	uint32_t filter_cfg = (gFbSeamFilter & 3u) << 16;
+
 	out->src_x[0] = 0;
 	out->src_w[0] = left_w;
-	out->src_x[1] = split_x;
-	out->src_w[1] = src_w - split_x;
+	out->src_x[1] = right_x;
+	out->src_w[1] = src_w - right_x;
 	out->dst_x[0] = 0;
 	out->dst_w[0] = dst_w0;
 	out->dst_x[1] = dst_w0;
@@ -262,12 +293,12 @@ dpu_scale_plan(uint32_t src_w, uint32_t src_h, uint32_t dst_w0, uint32_t dst_w1,
 	out->init_phase_x[0] = 0u;
 	out->init_phase_x[1] = init_x1_s515 & FLIP_QSEED3_PHASE_INIT_MASK;
 	out->init_phase_y = 0u;
-	out->preload = FLIP_QSEED3_PRELOAD_QSEED4;
-	out->scale_enable = (src_w != dst_w || src_h != dst_h);
+	out->preload = ((h_preload & 0x7fu) << 0) | (2u << 8) | ((h_preload & 0x7fu) << 16) | (2u << 24);
+	out->scale_enable = scale_enable;
 	out->qseed_op_mode = FLIP_QSEED3_OP_ALPHA_EN | FLIP_QSEED3_OP_ALPHA_BIL |
 	    (is_l10r ? 0u : FLIP_QSEED3_OP_8BIT);
 	if (out->scale_enable) {
-		out->qseed_op_mode |= FLIP_QSEED3_OP_ENABLE | FLIP_QSEED3_OP_FILTER_BIL | FLIP_QSEED3_OP_BLEND_CFG;
+		out->qseed_op_mode |= FLIP_QSEED3_OP_ENABLE | filter_cfg | FLIP_QSEED3_OP_BLEND_CFG;
 	}
 	return true;
 }
@@ -374,13 +405,28 @@ flip_config_scale(uint32_t src_w, uint32_t src_h, uint32_t stride, uint32_t fmt)
 	dpuScale.fmt = fmt;
 #ifndef FB_DPU_SCALE_HOST_TEST
 	if (!dpuScale.logged) {
+		uint32_t b0 = FLIP_MDP + flipPipe[0].base, q0 = b0 + FLIP_QSEED3_OFFSET;
+		uint32_t b1 = FLIP_MDP + flipPipe[1].base, q1 = b1 + FLIP_QSEED3_OFFSET;
+
 		dpuScale.logged = true;
-		IOLog("MiniIOMobileFramebuffer: flip: DPU scale active (%ux%u -> %u+%ux%u, "
+		IOLog("MiniIOMobileFramebuffer: flip: DPU scale active (%ux%u -> %u+%ux%u, ov=%u preload=%u filt=%u, "
 		    "vig0 w=%u op=%08x init=%#x/%#x, vig1 x=%u w=%u op=%08x init=%#x/%#x, step=%#x/%#x)\n",
 		    src_w, src_h, dpuScale.dst_w[0], dpuScale.dst_w[1], dpuScale.dst_h,
+		    gFbSeamOv, gFbSeamPreload, gFbSeamFilter,
 		    plan.src_w[0], plan.op_mode[0], plan.init_phase_x[0], plan.init_phase_y,
 		    plan.src_x[1], plan.src_w[1], plan.op_mode[1], plan.init_phase_x[1], plan.init_phase_y,
 		    plan.phase_step_h, plan.phase_step_v);
+		IOLog("MiniIOMobileFramebuffer: flip: DPU hw readback vig0(ver=%08x op=%08x qop=%08x src=%08x xy=%08x "
+		    "dst=%08x init=%08x pre=%08x lpf=%08x lr=%08x req=%08x) vig1(op=%08x qop=%08x src=%08x xy=%08x "
+		    "dst=%08x init=%08x pre=%08x lpf=%08x lr=%08x req=%08x)\n",
+		    flip_rd(q0 + 0x00u), flip_rd(b0 + FLIP_SSPP_OP_MODE), flip_rd(q0 + FLIP_QSEED3_OP_MODE),
+		    flip_rd(b0 + FLIP_SSPP_SRC_SIZE), flip_rd(b0 + FLIP_SSPP_SRC_XY), flip_rd(b0 + FLIP_SSPP_OUT_SIZE),
+		    flip_rd(q0 + FLIP_QSEED3_PHASE_INIT_Y_H), flip_rd(q0 + FLIP_QSEED3_PRELOAD), flip_rd(q0 + 0x64u),
+		    flip_rd(b0 + FLIP_SSPP_SW_PIX_EXT_C0_LR), flip_rd(b0 + FLIP_SSPP_SW_PIX_EXT_C0_REQ),
+		    flip_rd(b1 + FLIP_SSPP_OP_MODE), flip_rd(q1 + FLIP_QSEED3_OP_MODE),
+		    flip_rd(b1 + FLIP_SSPP_SRC_SIZE), flip_rd(b1 + FLIP_SSPP_SRC_XY), flip_rd(b1 + FLIP_SSPP_OUT_SIZE),
+		    flip_rd(q1 + FLIP_QSEED3_PHASE_INIT_Y_H), flip_rd(q1 + FLIP_QSEED3_PRELOAD), flip_rd(q1 + 0x64u),
+		    flip_rd(b1 + FLIP_SSPP_SW_PIX_EXT_C0_LR), flip_rd(b1 + FLIP_SSPP_SW_PIX_EXT_C0_REQ));
 	}
 #endif
 	return true;
