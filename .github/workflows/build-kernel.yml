@@ -25,8 +25,12 @@ jobs:
         with:
           path: hackios-xnu-kernel
 
-      - name: Show Xcode & disk info
+      - name: Install build prerequisites (gmake)
         run: |
+          if ! command -v gmake >/dev/null 2>&1; then
+            brew install make
+          fi
+          gmake --version | head -n 2
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
           df -h
@@ -60,22 +64,25 @@ jobs:
         working-directory: hackios-xnu-kernel
         run: bash xnu26/deps-macos.sh --stage1
 
-      - name: Export kernel headers (step 3)
-        working-directory: hackios-xnu-kernel
-        run: |
-          mkdir -p out
-          bash xnu26/build-macos.sh exporthdrs installhdrs > out/headers.log 2>&1 || { tail -n 80 out/headers.log; exit 1; }
-
-      - name: Prepare deps stage 2 (step 4)
-        working-directory: hackios-xnu-kernel
-        run: bash xnu26/deps-macos.sh --stage2
-
-      - name: Build ath12k Wi-Fi object (step 5)
+      - name: Build ath12k Wi-Fi object (step 3)
         if: ${{ !inputs.no_wifi }}
         working-directory: hackios-xnu-kernel
         run: |
           mkdir -p out
           bash tools/mk-ath12k.sh > out/ath12k.log 2>&1 || { tail -n 80 out/ath12k.log; exit 1; }
+          tail -n 5 out/ath12k.log
+
+      - name: Export kernel headers (step 4)
+        working-directory: hackios-xnu-kernel
+        env:
+          NO_WIFI: ${{ inputs.no_wifi && '1' || '' }}
+        run: |
+          mkdir -p out
+          bash xnu26/build-macos.sh exporthdrs installhdrs > out/headers.log 2>&1 || { tail -n 100 out/headers.log; exit 1; }
+
+      - name: Prepare deps stage 2 (step 5)
+        working-directory: hackios-xnu-kernel
+        run: bash xnu26/deps-macos.sh --stage2
 
       - name: Build XNU kernel (step 6)
         working-directory: hackios-xnu-kernel
