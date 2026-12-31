@@ -47,11 +47,20 @@ static void lck_mtx_lock(int *l) { assert((*l)++ == 0); }
 static void lck_mtx_unlock(int *l) { assert((*l)-- == 1); }
 typedef void *event_t;
 static unsigned wakeups;
+static void (*on_wait)(event_t);
 static void thread_wakeup(event_t e) { (void)e; wakeups++; }
 static int lck_mtx_sleep_deadline(int *l, int f, event_t e, int it, uint64_t deadline) {
-    (void)f; (void)e; (void)it;
+    (void)f; (void)it;
     assert(*l == 1);
-    if (fake_now < deadline) fake_now = deadline;
+    if (on_wait) {
+        lck_mtx_unlock(l);
+        fake_now += NSEC_PER_MSEC;
+        assert(fake_now < deadline);
+        on_wait(e);
+        lck_mtx_lock(l);
+    } else if (fake_now < deadline) {
+        fake_now = deadline;
+    }
     return 0;
 }
 
@@ -343,6 +352,7 @@ static void test_pdo_and_encoders(void) {
 /* ---- Row 8: MCA 36 B short resp, bad seq, stale gen, tx refused, write fail, short notify after fault ---- */
 enum tx_behavior {
     TX_OK_REPLY,
+    TX_ASYNC_REPLY,
     TX_SHORT_36B,
     TX_BAD_SEQ,
     TX_RECONNECT_STALE,
@@ -360,6 +370,15 @@ static uint32_t g_mock_vbus_uv = 5050000u;
 static uint32_t g_mock_chgr = 0u;
 static uint32_t g_mock_otg_boost = 0u;
 static uint32_t g_mock_otg_gate = 0u;
+
+static struct pmic_mca_response deferred;
+static void deliver_response(event_t event) {
+    assert(event == &pmic_glink_state.pending && !pmic_glink_state.pending.done);
+    on_wait = NULL;
+    unsigned before = wakeups;
+    annibale_pmic_glink_rx(&deferred, sizeof(deferred));
+    assert(pmic_glink_state.pending.done && wakeups == before + 1);
+}
 
 static int mock_tx(const void *data, uint32_t len) {
     assert(len == sizeof(struct pmic_mca_request));
@@ -425,6 +444,12 @@ static int mock_tx(const void *data, uint32_t len) {
     } else if (req->opcode == BATTMGR_OP_BAT_INFO && req->property == MCA_PROP_OTG_GATE_EN) {
         put_le32(resp.value, g_mock_otg_gate);
     }
+    if (g_tx_mode == TX_ASYNC_REPLY) {
+        assert(!on_wait);
+        deferred = resp;
+        on_wait = deliver_response;
+        return 0;
+    }
     annibale_pmic_glink_rx(&resp, sizeof(resp));
     /* Duplicate reply with same seq must be counted as dup and ignored. */
     annibale_pmic_glink_rx(&resp, sizeof(resp));
@@ -467,9 +492,12 @@ static void test_mca_transactions_and_faults(void) {
     pmic_glink_poll_and_control(&lim);
     assert(!pmic_glink_state.applied_set && g_last_en_sent == 0);
 
-    /* Next valid transaction succeeds and commits applied */
-    g_tx_mode = TX_OK_REPLY;
+    /* The receiver can complete the transaction after the sending thread blocks. */
+    g_tx_mode = TX_ASYNC_REPLY;
+    uint32_t sent = g_tx_calls, completed = pmic_glink_state.stats.ok;
     pmic_glink_poll_and_control(&lim);
+    assert(!on_wait && g_tx_calls > sent && g_tx_calls - sent == pmic_glink_state.stats.ok - completed);
+    g_tx_mode = TX_OK_REPLY;
     assert(pmic_glink_state.applied_set && pmic_glink_state.applied.enable && g_last_en_sent == 1);
 
     /* Stop failure latches stop_unconfirmed and blocks re-enable until stop succeeds */

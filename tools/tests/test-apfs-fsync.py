@@ -12,18 +12,26 @@ STUBS = r"""
 #include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <sys/types.h>
 
 struct apfs_mount { int commits; };
-struct apfs_node { struct apfs_mount *an_mount; int an_wseq; };
+struct apfs_node { struct apfs_mount *an_mount; int an_wseq; uint64_t an_id; bool an_gone; };
 typedef struct vnode { bool regular; off_t size; struct apfs_node node; } *vnode_t;
 struct vnop_fsync_args { vnode_t a_vp; int a_waitfor; };
 enum { MNT_WAIT = 1, UBC_SYNC = 2, UBC_PUSHDIRTY = 4, APFS_WHY_FSYNC = 8, F_FULLFSYNC = 10, F_BARRIERFSYNC = 11 };
 #define APFS_VP(vp) (&(vp)->node)
+#define os_atomic_load(p, order) __atomic_load_n(p, __ATOMIC_ACQUIRE)
+#define os_atomic_store(p, value, order) __atomic_store_n(p, value, __ATOMIC_RELEASE)
 
 static bool writable = true, broken = false, data_dirty = false;
+static bool recycling, open_file;
 static int page_error, commit_error, pushes, flushes, flags;
 static int vnode_isreg(vnode_t vp) { return vp->regular; }
+static int vnode_isrecycled(vnode_t vp) { (void)vp; return recycling; }
+static int vnode_isinuse(vnode_t vp, int count) { (void)vp; assert(count == 0); return open_file; }
+static void vnode_recycle(vnode_t vp) { (void)vp; recycling = true; }
+static void ubc_setsize(vnode_t vp, off_t size) { vp->size = size; }
 static off_t ubc_getsize(vnode_t vp) { return vp->size; }
 static int ubc_msync(vnode_t vp, off_t start, off_t end, void *resid, int requested) {
     assert(start == 0 && end == vp->size && resid == NULL);
@@ -44,7 +52,7 @@ static int apfs_wcommit(struct apfs_mount *am, bool push, int seq, int why) {
 TESTS = r"""
 int main(void) {
     struct apfs_mount mount = {0};
-    struct vnode vnode = {true, 65536, {&mount, 2}};
+    struct vnode vnode = {true, 65536, {&mount, 2, 42, false}};
     struct vnop_fsync_args args = {&vnode, MNT_WAIT};
     const int errors[] = {EIO, ENOSPC, 0};
     for (size_t i = 0; i < sizeof(errors)/sizeof(errors[0]); i++) {
@@ -94,6 +102,37 @@ int main(void) {
     assert(apfs_vnop_fsync(&args) == 0 && pushes == 1 && flushes == 1 && !data_dirty);
     assert(apfs_vnop_fsync(&args) == 0 && pushes == 2 && flushes == 1);
 
+    /* A live empty file and a different inode both keep the normal flush path. */
+    vnode.size = 0;
+    data_dirty = true;
+    assert(apfs_vnop_fsync(&args) == 0 && !data_dirty);
+    apfs_wgone(&vnode, 43);
+    assert(vnode_isrecycled(&vnode) && !vnode.node.an_gone);
+    data_dirty = true;
+    assert(apfs_vnop_fsync(&args) == 0 && !data_dirty);
+
+    /* vclean calls fsync on the retired vnode with unrelated data dirty on the volume. */
+    vnode.size = 4096;
+    apfs_wgone(&vnode, 42);
+    assert(vnode.node.an_gone && vnode.size == 0 && !vnode_isinuse(&vnode, 0));
+    data_dirty = true;
+    flushes = pushes = 0;
+    assert(apfs_vnop_fsync(&args) == 0 && data_dirty && !pushes && !flushes);
+    commit_error = EIO;
+    assert(ioctl_sync(F_FULLFSYNC, &vnode) == EIO && ioctl_sync(F_BARRIERFSYNC, &vnode) == EIO);
+    vnode.node.an_wseq++;
+    assert(apfs_vnop_fsync(&args) == EIO);
+    mount.commits++;
+    open_file = true;
+    assert(apfs_vnop_fsync(&args) == EIO);
+    open_file = false;
+    recycling = false;
+    assert(apfs_vnop_fsync(&args) == EIO);
+    recycling = true;
+    vnode.size = 4096;
+    assert(apfs_vnop_fsync(&args) == EIO && pushes == 1);
+    vnode.size = 0;
+
     /* Poisoned writable mount (w != NULL, broken == true) fails fsync with EIO instead of 0. */
     broken = true;
     pushes = 0;
@@ -106,6 +145,9 @@ int main(void) {
 
 def main():
     source = SOURCE.read_text()
+    directory_ops = SOURCE.with_name("apfs_vnops_dir.inc").read_text()
+    start = directory_ops.index("static void\napfs_wgone(")
+    gone = directory_ops[start:directory_ops.index("\n}", start) + 2]
     start = source.index("static int\napfs_sync_pages(")
     end = source.index("\n}", source.index("int\napfs_vnop_fsync(")) + 2
     fsync = source[start:end]
@@ -118,7 +160,7 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         c_file = Path(directory) / "sync.c"
         binary = c_file.with_suffix("")
-        c_file.write_text(STUBS + fsync + "\n" + ioctl + TESTS)
+        c_file.write_text(STUBS + gone + "\n" + fsync + "\n" + ioctl + TESTS)
         subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
                         str(c_file), "-o", str(binary)], check=True)
         subprocess.run([str(binary)], check=True)

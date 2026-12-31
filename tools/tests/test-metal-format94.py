@@ -125,8 +125,9 @@ static struct {
 #define rw_pipe_key(...) ((void)0)
 #define rw_pipe_find(...) NULL
 #define rw_pipe_keep(...) ((void)0)
+struct rw_pipe_inflight { int unused; };
 #define rw_pipe_inflight_enter(...) true
-#define rw_pipe_inflight_try_enter(...) true
+#define rw_pipe_inflight_try_enter(...) true /* --revision can select the split entry points. */
 #define rw_pipe_inflight_leave(...) ((void)0)
 #define rw_fg_compile_enter() ((void)0)
 #define rw_fg_compile_leave() ((void)0)

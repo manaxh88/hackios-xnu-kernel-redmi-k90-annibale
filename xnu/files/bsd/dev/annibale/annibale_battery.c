@@ -256,8 +256,8 @@ spmi_read_reg(struct spmi_peripheral *mod, uint8_t reg, uint8_t *val)
 /* Forward declarations needed by annibale_charger_mca.inc before trace/power includes. */
 static int battery_trace;
 static uint32_t trace_refused;
-static int battery_power_capture;
-static int battery_only;
+static int battery_power_capture;  /* 0 disables capture, 1 uses regular samples, larger values specify milliseconds. */
+static int battery_only;           /* Pause USB input for a battery measurement. */
 static bool chg_hv_enabled;
 static uint64_t adc5_abs_to_ms(uint64_t abs_time);
 
@@ -1091,10 +1091,7 @@ stage2_probe_once(void)
 static void
 battery_on_chls_write(__unused uint8_t soc, __unused uint8_t flags, __unused uint32_t gen)
 {
-	lck_mtx_lock(&pmic_glink_lock);
-	pmic_glink_state.chls_changed = true;
-	thread_wakeup((event_t)&pmic_glink_state.notified);
-	lck_mtx_unlock(&pmic_glink_lock);
+	battery_request_sample();
 }
 
 #include "annibale_battery_wait.inc"

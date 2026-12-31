@@ -533,47 +533,41 @@ rw_descriptor_integer(id object, const char *name, NSUInteger fallback)
 		    &shape, linked, num_linked);
 	render = rw_pipe_find(_mesa, key, &info);
 	bool reused = render != NULL;
-	bool building = false;
 	if (!reused) {
-		/* claim the key so the prewarm replay skips it; when the replay is mid-build
-		 * of it, read the cache once more and otherwise build a copy here
-		 * (annibalemetal_pipecache.inc, before rw_pipe_inflight_try_enter, says why) */
-		building = rw_pipe_inflight_try_enter(_mesa, key);
-		if (!building) {
-			render = rw_pipe_find(_mesa, key, &info);
-			reused = render != NULL;
+		struct rw_pipe_inflight claim;
+		bool building = rw_pipe_inflight_enter(&claim, _mesa, key, false);
+		/* Another owner can finish between the first lookup and registration. */
+		render = rw_pipe_find(_mesa, key, &info);
+		reused = render != NULL;
+		@try {
+			if (!reused) {
+				rw_fg_compile_enter();
+				render = mesa.render_create_linked != NULL
+				    ? mesa.render_create_linked(_mesa, [vertex_air bytes], [vertex_air length], vertex_name,
+					  [fragment_air bytes], [fragment_air length], fragment != nil ? fragment_name : NULL,
+					  linked, num_linked, &shape, &info, why, sizeof(why))
+				    : mesa.render_create(_mesa, [vertex_air bytes], [vertex_air length], vertex_name,
+					  [fragment_air bytes], [fragment_air length], fragment != nil ? fragment_name : NULL,
+					  &shape, &info, why, sizeof(why));
+				if (render != NULL) {
+					rw_pipe_keep(_mesa, key, render, &info);
+				}
+			}
+		} @finally {
+			if (!reused) {
+				rw_fg_compile_leave();
+			}
+			if (building) {
+				rw_pipe_inflight_leave(&claim);
+			}
 		}
 	}
-	if (!reused) {
-		rw_fg_compile_enter();
-		render = mesa.render_create_linked != NULL
-		    ? mesa.render_create_linked(_mesa, [vertex_air bytes], [vertex_air length], vertex_name,
-			  [fragment_air bytes], [fragment_air length], fragment != nil ? fragment_name : NULL,
-			  linked, num_linked, &shape, &info, why, sizeof(why))
-		    : mesa.render_create(_mesa, [vertex_air bytes], [vertex_air length], vertex_name,
-			  [fragment_air bytes], [fragment_air length], fragment != nil ? fragment_name : NULL,
-			  &shape, &info, why, sizeof(why));
-		rw_fg_compile_leave();
-		if (render != NULL) {
-			rw_pipe_keep(_mesa, key, render, &info);
-		}
-		/* leaving the exclusion after the keep, not before it: a waiter woken while the
-		 * cache is still empty reads the miss as a failed build and builds a second copy,
-		 * which is the duplicated work the exclusion exists to prevent */
-		if (building) {
-			rw_pipe_inflight_leave(_mesa, key);
-		}
-		if (render != NULL) {
-			/* harvested with the exact inputs of the build, before the linked
-			 * scratch goes: next boot's prewarm rebuilds this pipeline before
-			 * anyone asks for it */
-			rw_harvest_record(key, [vertex_air bytes], [vertex_air length], vertex_name,
-					  [fragment_air bytes], [fragment_air length],
-					  fragment != nil ? fragment_name : NULL,
-					  &shape, linked, num_linked);
-		}
-	} else {
+	if (reused) {
 		rw_harvest_touch(key);
+	} else if (render != NULL) {
+		rw_harvest_record(key, [vertex_air bytes], [vertex_air length], vertex_name,
+		    [fragment_air bytes], [fragment_air length], fragment != nil ? fragment_name : NULL,
+		    &shape, linked, num_linked);
 	}
 	rw_linked_free(linked_scratch);
 	{

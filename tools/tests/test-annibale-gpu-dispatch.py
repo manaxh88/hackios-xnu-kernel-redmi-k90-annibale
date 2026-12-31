@@ -21,6 +21,9 @@ STUB = r'''
 typedef uintptr_t vm_offset_t;
 static bool annibale, adreno8_gpu8_keep, adreno8_gpu8_ifpc, adreno8_gpu8_preempt, adreno8_gpu8_return, adreno8_gpu_recover_enabled, adreno8_gpu_coherent, adreno8_gpu_stall, bo_open, self_test, publish_ok;
 struct adreno8_block { const char *name; uint32_t phys, size; vm_offset_t base; };
+uint32_t adreno8_get(struct adreno8_block *b, const char *name, uint32_t offset);
+void adreno8_put(struct adreno8_block *b, const char *name, uint32_t offset, uint32_t value);
+void adreno8_settle(void);
 struct adreno8_gpu_space { bool is_on; };
 #define SCTLR_ON (1u | 2u | 4u | 32u)
 #define SCTLR_CFCFG (1u << 7)

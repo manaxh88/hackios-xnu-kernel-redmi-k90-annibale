@@ -888,7 +888,7 @@ static const struct identity {
 } identities[] = {
 	{ "d22", "t8015", 0x8015, 0x06, "MQAC2", "LL/A", "A1865", IDENTITY_TABLE(identity_root), IDENTITY_TABLE(identity_product),
 	  IDENTITY_TABLE(identity_haptics), IDENTITY_TABLE(identity_camera), { NULL, 0, NULL }, { NULL, 0, NULL } },
-	{ "v57", "t8150", 0x8150, 0x08, "MG744", "CH/A", "A3521", IDENTITY_TABLE(v57_identity_root), IDENTITY_TABLE(v57_identity_product),
+	{ "v57", "t8150", 0x8150, 0x08, "MG4H4", "LL/A", "A3258", IDENTITY_TABLE(v57_identity_root), IDENTITY_TABLE(v57_identity_product),
 	  IDENTITY_TABLE(v57_identity_haptics), IDENTITY_TABLE(v57_identity_camera), IDENTITY_TABLE(v57_identity_buttons),
 	  IDENTITY_TABLE(v57_identity_audio) },
 };

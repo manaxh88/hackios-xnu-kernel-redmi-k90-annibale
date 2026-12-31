@@ -14,12 +14,33 @@ static struct {
 		uint8_t soc, shown, external, status;
 	} rows[POWER_SAMPLE_COUNT];
 } battery_power;
-static int battery_power_capture;               /* 0: off; 1: a row for every regular sample; else a row each so many ms */
 
-/* For measuring: the USB input paused, so that the gauge's current is the whole phone's load. Off again at every start. */
-static int battery_only;
-SYSCTL_INT(_kern_annibale, OID_AUTO, battery_only, CTLFLAG_RW | CTLFLAG_LOCKED, &battery_only, 0,
-    "1: the phone runs from its battery with the cable in (applied with the next charging limits)");
+static void
+battery_request_sample(void)
+{
+	lck_mtx_lock(&pmic_glink_lock);
+	pmic_glink_state.resample = true;
+	thread_wakeup((event_t)&pmic_glink_state.notified);
+	lck_mtx_unlock(&pmic_glink_lock);
+}
+
+/* Re-evaluate the limits on both edges, including a restore during the long screen-off wait. */
+static int
+battery_only_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int enable = os_atomic_load(&battery_only, relaxed), changed = 0;
+	int error = sysctl_io_number(req, enable, sizeof(enable), &enable, &changed);
+
+	if (error == 0 && changed && enable != os_atomic_load(&battery_only, relaxed)) {
+		os_atomic_store(&battery_only, enable, relaxed);
+		battery_request_sample();
+	}
+	return error;
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, battery_only, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, battery_only_sysctl, "I", "1: pause USB input for a battery measurement at the next policy update");
 
 /* The wait before the next sample, INTERVAL_MS unless a capture asks for less. */
 static uint32_t
@@ -48,6 +69,9 @@ battery_power_capture_sysctl(__unused struct sysctl_oid *oidp, __unused void *ar
 		}
 		os_atomic_store(&battery_power_capture, enable, relaxed);
 		lck_mtx_unlock(&battery_power_lock);
+		if (enable > 1) {
+			battery_request_sample();
+		}
 	}
 	return error;
 }

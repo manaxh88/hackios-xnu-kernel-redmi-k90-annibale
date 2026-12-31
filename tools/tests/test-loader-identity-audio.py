@@ -10,7 +10,7 @@
    tunings of iOS 26 for iPhone18,3). When the firmware's tree is on this machine
    (out/ipsw/v57/26/DeviceTree.v57ap.bin) the header is made again from it with the documented
    flags and must come out identical.
-3. The production /product block of xnuloader/loader_05_layout_run_kernel.inc, compiled with the
+3. The model fields and /product block of xnuloader/loader_05_layout_run_kernel.inc, compiled with the
    production device-tree writer and identity table under ASan+UBSan: for v57 /product has an
    audio node holding name, acoustic-id and supports-barge-in only and the log says
    "product/audio: acoustic-id 8023", for d22 no audio node and no such line; haptics stays where
@@ -140,6 +140,7 @@ def function(text, name):
 def check_device_tree(directory):
     base = (LOADER / "loader_01_base_log_dt.inc").read_text()
     layout = (LOADER / "loader_05_layout_run_kernel.inc").read_text()
+    model = layout[layout.index('dt_prop_padded(&w, "model-number"'):layout.index('dt_prop_u32(&w, "#address-cells"')]
     a = layout.index("\t/* the product: screen class")
     b = layout.index("\t/* MobileGestalt reads the home-button type")
     identity = base[base.index("struct identity_table {"):base.index("static void\ndt_identity(")]
@@ -147,7 +148,7 @@ def check_device_tree(directory):
               "static char said[64];\n"
               "static void print(const char *f, const char *name, uint64_t v) { snprintf(said, sizeof(said), f, name, (unsigned)v); }\n"
               + base[base.index("struct dt_writer {"):base.index("};", base.index("struct dt_writer {")) + 3]
-              + "\n" + "".join(function(base, n) for n in ("str_len", "str_eq", "dt_prop", "dt_prop_str", "dt_prop_u32"))
+              + "\n" + "".join(function(base, n) for n in ("str_len", "str_eq", "dt_prop", "dt_prop_str", "dt_prop_u32", "dt_prop_padded"))
               + (LOADER / "identity.h").read_text() + (LOADER / "identity_v57.h").read_text()
               + "static int gamut_p3;\nstatic int front_cam_rotation_isp = 0;\n" + identity
               + "".join(function(base, n) for n in ("dt_identity", "dt_identity_one", "dt_begin", "dt_end"))
@@ -156,7 +157,7 @@ def check_device_tree(directory):
               "\tconst struct identity *id = &identities[argv[1][0] - '0'];\n"
               "\tint torch_requested = 1, camera_requested = 0;\n"
               "\tstruct dt_writer w = { buf, buf, { 0 }, 0 };\n"
-              "\tdt_begin(&w, \"device-tree\");\n" + layout[a:b] + "\tdt_end(&w);\n"
+              "\tdt_begin(&w, \"device-tree\");\n" + model + layout[a:b] + "\tdt_end(&w);\n"
               "\tfwrite(buf, 1, (size_t)(w.cur - buf), stdout);\n\tfputs(said, stderr);\n\t(void)argc;\n\treturn 0;\n}\n")
     c, binary = Path(directory) / "dt.c", Path(directory) / "dt"
     c.write_text(source)
@@ -172,6 +173,10 @@ def check_device_tree(directory):
         ck(run.stderr == (b"product/audio: acoustic-id 8023\n" if name == "v57" else b""), name + "_dt_log_line")
         root, end = mk.parse(blob)
         ck(end == len(blob), name + "_dt_consumed_whole")
+        fields = dict(root[0])
+        number, regulatory = (b"MG4H4", b"A3258") if name == "v57" else (b"MQAC2", b"A1865")
+        for key, value in (("model-number", number), ("region-info", b"LL/A"), ("regulatory-model-number", regulatory)):
+            ck(fields.get(key) == value.ljust(32, b"\0"), f"{name}_dt_{key}")
         product = {mk.name_of(c): c for c in root[1]}.get("product")
         children = {mk.name_of(c): c for c in product[1]} if product else {}
         ck("haptics" in children and "camera" in children, name + "_dt_haptics_camera_kept")

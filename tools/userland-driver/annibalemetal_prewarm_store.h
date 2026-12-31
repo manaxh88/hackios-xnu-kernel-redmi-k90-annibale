@@ -475,8 +475,10 @@ rw_prewarm_blob_put(const char *root, const void *data, size_t len,
 	}
 	struct stat st;
 	if (stat(path, &st) == 0 && S_ISREG(st.st_mode) && (uint64_t)st.st_size == (uint64_t)len) {
-		/* Refresh mtime so a concurrent pruner does not treat this blob as an old orphan. */
-		(void)utimes(path, NULL);
+		/* Orphan age and recency use whole seconds. */
+		if (st.st_mtime != time(NULL)) {
+			(void)utimes(path, NULL);
+		}
 		return true;
 	}
 	return rw_prewarm_atomic_write(path, data, len, false);
@@ -712,6 +714,36 @@ rw_prewarm_entry_load_blobs(const char *root, struct rw_prewarm_entry *e)
 	return true;
 }
 
+/* A new process can compile before replay reaches the same entry. Refresh the
+ * existing record only if it still has exactly the bytes we would publish. */
+static inline bool
+rw_prewarm_refresh_entry(const char *path, const uint8_t *record, size_t len)
+{
+	int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+	if (fd < 0) {
+		return false;
+	}
+	struct stat st;
+	bool same = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink == 1 &&
+	    (st.st_mode & 0777) == 0666 && (uint64_t)st.st_size == len;
+	uint8_t buf[2048];
+	for (size_t off = 0; same && off < len;) {
+		size_t size = len - off < sizeof(buf) ? len - off : sizeof(buf);
+		ssize_t n = read(fd, buf, size);
+		if (n <= 0 || memcmp(buf, record + off, (size_t)n)) {
+			same = false;
+			break;
+		}
+		off += (size_t)n;
+	}
+	if (same && st.st_mtime != time(NULL)) {
+		same = futimes(fd, NULL) == 0;
+	}
+	same = same && fstat(fd, &st) == 0 && st.st_nlink == 1;
+	close(fd);
+	return same;
+}
+
 static inline bool
 rw_prewarm_entry_write(const char *root, const char *prog,
     const uint8_t key[RW_PREWARM_SHA_BYTES],
@@ -846,7 +878,8 @@ rw_prewarm_entry_write(const char *root, const char *prog,
 		free(rec);
 		return false;
 	}
-	bool ok = rw_prewarm_atomic_write(entry_path, rec, (size_t)total, false);
+	bool ok = rw_prewarm_refresh_entry(entry_path, rec, (size_t)total) ||
+	    rw_prewarm_atomic_write(entry_path, rec, (size_t)total, false);
 	free(rec);
 	return ok;
 }

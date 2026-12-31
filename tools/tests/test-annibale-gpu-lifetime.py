@@ -90,7 +90,12 @@ static void IOLockLock(IOLock *l) { assert(l && l->depth++ == 0); }
 static void IOLockUnlock(IOLock *l) { assert(l && l->depth-- == 1); }
 struct gpu_io_stat { uint64_t queueing, span; };
 static void gpuLockIoctl(uint32_t) { IOLockLock(gGPULock); }
-static uint64_t ioLock(struct gpu_io_stat *, uint32_t selector) { gpuLockIoctl(selector); return 0; }
+static void (*before_lock)();
+static uint64_t ioLock(struct gpu_io_stat *, uint32_t selector) {
+    if (before_lock) before_lock();
+    gpuLockIoctl(selector);
+    return 0;
+}
 static void ioUnlock(struct gpu_io_stat *, uint64_t) { IOLockUnlock(gGPULock); }
 static void depthWaitEntry(uint32_t, uint32_t) {}
 static void depthWaitExit(uint32_t, uint64_t) {}
@@ -434,6 +439,19 @@ static void kept() {
     c.freeBuffer(b); b = allocate(c, GPU_KEEP_FROM);
     assert(b->memory == m && c.fKeptBytes == 0 && unmap_calls == 0);
     c.freeBuffer(b); assert(c.dropKept(&c.fKept[0]) && m->freed); c.free();
+    // The close wins the lock after gemNew has sampled its start time.
+    reset(); c = client(); gGPUKeep = 1; b = allocate(c, GPU_KEEP_FROM); m = b->memory;
+    static AnnibaleGPUUserClient *peer;
+    static uint32_t handle;
+    peer = &c;
+    handle = b - c.fBuffers + 1;
+    before_lock = [] {
+        before_lock = nullptr;
+        now++;
+        assert(peer->gemClose(handle) == kIOReturnSuccess);
+    };
+    assert(allocate(c, GPU_KEEP_FROM)->memory == m && gGPUStat.expire_drop == 0 && unmap_calls == 0);
+    c.clientClose(); c.free();
     reset(); c = client(); gGPUKeep = 1; b = allocate(c, GPU_KEEP_FROM); m = b->memory;
     c.freeBuffer(b); unmap_ok = false; now = (GPU_KEPT_SECONDS + 1ull) * NSEC_PER_SEC;
     msm_gem_new request{GPU_KEEP_FROM, 0, 0}; struct gpu_io_stat io{};
@@ -1045,7 +1063,7 @@ int main() {
     cross_slot_last_use_and_stall(); g11_long_submission_progress(); protect_huge_from_bytecap_evict(); reclaim_space();
     unmapped_buffers(); user_mapping(); reuse_zeroed(); cache_maintenance();
     reset();
-    printf("AnnibaleGPU production lifecycle: 46 scenarios at %llu-byte pages passed\n", (unsigned long long)PAGE_SIZE);
+    printf("AnnibaleGPU production lifecycle: 47 scenarios at %llu-byte pages passed\n", (unsigned long long)PAGE_SIZE);
 }
 '''
 

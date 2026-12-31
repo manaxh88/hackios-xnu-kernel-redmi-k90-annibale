@@ -22,10 +22,7 @@ HARNESS = r"""
 #include <stdlib.h>
 #include <string.h>
 
-#define GLINK_INTENT        5u
-#define GLINK_RX_INTENT_REQ 7u
-#define GLINK_TX_DATA       9u
-#define GLINK_TX_DATA_CONT  12u
+__GLINK_COMMANDS__
 #define Z_WAITOK            0
 #define Z_ZERO              1
 #define kalloc_type(T, fl)  ((T *)calloc(1, sizeof(T)))
@@ -36,14 +33,19 @@ HARNESS = r"""
 #endif
 
 static void *kalloc_data(size_t n, int flags) { (void)flags; return malloc(n); }
-static void kfree_data(void *p, size_t n) { (void)n; free(p); }
+/* XNU's kfree_data clears the caller's lvalue. */
+#define kfree_data(p, n) do { (void)(n); free(p); (p) = NULL; } while (0)
 static uint64_t clock_ticks = 12345678ULL;
 static uint64_t mach_absolute_time(void) { return clock_ticks; }
 
 typedef int lck_mtx_t;
-static lck_mtx_t sensors_lck;
-static void lck_mtx_lock(lck_mtx_t *l) { (void)l; }
-static void lck_mtx_unlock(lck_mtx_t *l) { (void)l; }
+static lck_mtx_t sensors_lck, glink_rx_lock;
+static void lck_mtx_lock(lck_mtx_t *l) {
+    if (l == &glink_rx_lock) { assert(!*l); *l = 1; }
+}
+static void lck_mtx_unlock(lck_mtx_t *l) {
+    if (l == &glink_rx_lock) { assert(*l); *l = 0; }
+}
 typedef void *event_t;
 typedef int wait_result_t;
 #define THREAD_AWAKENED     0
@@ -161,9 +163,14 @@ static void glink_send_open(uint16_t cid, const char *name) {
 }
 static uint64_t now_us(void) { return 0; }
 static void sleep_us(uint32_t us) { (void)us; }
-static void glink_poll_rx(void) { g_poll_rx_calls++; }
-static uint8_t g_smem[0x4000];
+static void glink_poll_rx(void);
+static uint8_t g_smem[0x5000];
+#define smem_base g_smem
+#define SMEM_SIZE sizeof(g_smem)
+static uint32_t glink_their_q = 0x1000, glink_their_q_size = GLINK_QUEUE_SIZE;
+static uint32_t glink_their_read_at = 8, glink_their_write_at = 12;
 static bool smem_peek(uint32_t off, void *dst, uint32_t len) {
+    if (off == glink_their_read_at) g_poll_rx_calls++;
     assert(off + len <= sizeof(g_smem));
     memcpy(dst, g_smem + off, len);
     return true;
@@ -171,10 +178,68 @@ static bool smem_peek(uint32_t off, void *dst, uint32_t len) {
 void annibale_qrtr_attach_node(uint32_t peer_node, int (*send)(const void *, uint32_t)) {
     (void)peer_node; (void)send;
 }
-void annibale_qrtr_input(const void *data, uint32_t length) { (void)data; (void)length; }
+static unsigned qrtr_packets, pmic_packets;
+void annibale_qrtr_input(const void *data, uint32_t length) {
+    qrtr_packets++;
+    assert(!glink_rx_lock && length && *(const uint8_t *)data == qrtr_packets);
+}
+static void annibale_pmic_glink_rx(const void *data, uint32_t length) {
+    assert(glink_rx_lock && length == 280 && *(const uint8_t *)data == 0x5a);
+    pmic_packets++;
+    assert(qrtr_packets == 3 && pmic_packets == 1);
+}
 
 __INTENTS_INC__
 __IPCRTR_INC__
+
+static uint16_t glink_pmic_their_cid = 3, glink_pmic_our_cid = 3;
+static uint16_t glink_gpr_their_cid, glink_gpr_our_cid, adsp_fastrpc_their_cid;
+static struct glink_intent_pool glink_pmic_intents, glink_gpr_intents;
+static void smem_poke(uint32_t off, uint32_t word) {
+    assert(off + 4 <= sizeof(g_smem));
+    memcpy(g_smem + off, &word, 4);
+}
+#define smem_item(...) 0u
+#define adsp_glink_our_cid_for(cid) (cid)
+#define adsp_fastrpc_has_pending() false
+#define adsp_fastrpc_rx_has_space() true
+#define adsp_fastrpc_request_open() abort()
+#define adsp_fastrpc_on_open(...) abort()
+#define adsp_fastrpc_on_open_ack(...) abort()
+#define adsp_fastrpc_on_intent_req(...) abort()
+#define adsp_fastrpc_on_intent(...) abort()
+#define adsp_fastrpc_on_tx_done(...) abort()
+#define adsp_fastrpc_rx_chunk(...) abort()
+#define handle_incoming_gpr(...) abort()
+#define glink_queue_intents(...) abort()
+#define annibale_pmic_glink_set_tx(...) abort()
+__GLINK_READ__
+__GLINK_POLL__
+
+static void enqueue_data(uint32_t *w, uint16_t cid, uint32_t len, uint8_t value) {
+    const uint32_t hdr[] = { GLINK_TX_DATA | ((uint32_t)cid << 16), 1, len, 0 };
+    assert((len & 7) == 0);
+    for (size_t i = 0; i < sizeof(hdr) + len; i++) {
+        g_smem[glink_their_q + *w] = i < sizeof(hdr) ? ((const uint8_t *)hdr)[i] : value;
+        *w = (*w + 1) % glink_their_q_size;
+    }
+}
+
+static void test_shared_rx_queue(uint32_t r) {
+    uint32_t w = r;
+    qrtr_packets = pmic_packets = 0;
+    enqueue_data(&w, adsp_ipcrtr_their_cid, 248, 1);
+    enqueue_data(&w, adsp_ipcrtr_their_cid, 1032, 2);
+    enqueue_data(&w, adsp_ipcrtr_their_cid, 1032, 3);
+    enqueue_data(&w, glink_pmic_their_cid, 280, 0x5a);
+    smem_poke(glink_their_read_at, r);
+    smem_poke(glink_their_write_at, w);
+    glink_poll_rx();
+    assert(qrtr_packets == 3 && pmic_packets == 1 && !glink_rx_lock);
+    assert(smem_peek(glink_their_read_at, &r, 4) && r == w);
+    glink_poll_rx();
+    assert(qrtr_packets == 3 && pmic_packets == 1);
+}
 __SCAN_FORBIDDEN__
 __ENV_CHANNELS__
 static uintptr_t tlmm_base;
@@ -319,18 +384,25 @@ int main(void) {
     /* 3. Fragmented RX reassembly across ring wrap + oversize recovery */
     uint8_t expect[120];
     for (uint32_t i = 0; i < sizeof(expect); i++) expect[i] = (uint8_t)(i * 3u + 7u);
-    uint32_t q_sz = sizeof(g_smem), r0 = q_sz - 32u;
-    for (uint32_t i = 0; i < 64u; i++) g_smem[(r0 + 16u + i) % q_sz] = expect[i];
+    uint32_t q_sz = sizeof(g_smem);
     uint8_t *out_buf = NULL; uint32_t out_len = 0;
-    adsp_ipcrtr_rx_chunk(GLINK_TX_DATA, 9u, 0u, q_sz, r0, 64u, 56u, &out_buf, &out_len);
-    assert(out_buf == NULL);
-    for (uint32_t i = 0; i < 56u; i++) g_smem[(128u + 16u + i) % q_sz] = expect[64u + i];
-    adsp_ipcrtr_rx_chunk(GLINK_TX_DATA_CONT, 9u, 0u, q_sz, 128u, 56u, 0u, &out_buf, &out_len);
-    assert(out_buf != NULL && out_len == 120u && memcmp(out_buf, expect, 120u) == 0);
-    free(out_buf); out_buf = NULL; out_len = 0;
+    for (uint32_t pad = 0; pad < 8; pad++) {
+        uint32_t r = q_sz - 32 - pad, first = 64 - pad, second = sizeof(expect) - first;
+        for (uint32_t i = 0; i < first; i++) g_smem[(r + 16 + i) % q_sz] = expect[i];
+        adsp_ipcrtr_rx_chunk(GLINK_TX_DATA, 9u, 0, q_sz, r, first, second, &out_buf, &out_len);
+        assert(out_buf == NULL);
+        memcpy(g_smem + 144, expect + first, second);
+        adsp_ipcrtr_rx_chunk(GLINK_TX_DATA_CONT, 9u, 0, q_sz, 128, second, 0, &out_buf, &out_len);
+        assert(out_buf != NULL && out_len == sizeof(expect) && !memcmp(out_buf, expect, sizeof(expect)));
+        kfree_data(out_buf, out_len);
+    }
     adsp_ipcrtr_rx_chunk(GLINK_TX_DATA, 9u, 0u, q_sz, 0u, 100u, ADSP_IPCRTR_REASM_MAX, &out_buf, &out_len);
     adsp_ipcrtr_rx_chunk(GLINK_TX_DATA_CONT, 9u, 0u, q_sz, 0u, 100u, 0u, &out_buf, &out_len);
     assert(out_buf == NULL);
+
+    /* One doorbell covers the whole batch, even when a packet wraps. */
+    test_shared_rx_queue(1400);
+    test_shared_rx_queue(GLINK_QUEUE_SIZE - 32);
 
     /* 4. XPU reserved + connectivity pin hard-deny guard */
     const uint32_t blocked[] = { 16, 17, 18, 19, 36, 37, 38, 39, 48, 49, 50, 51, 74 };
@@ -946,11 +1018,15 @@ def main() -> None:
     sensor_c = SENSORS_C.read_text()
     begin = sensor_c.index("\tcase ANNIBALE_SENSORS_GET_ACCEL_V1:")
     end = sensor_c.index("\tdefault:", begin)
+    adsp = (IPCRTR_INC.parent / "annibale_adsp.c").read_text()
     env_begin = sensor_c.index("enum environment_channel {")
     env_state = sensor_c[env_begin:sensor_c.index("static int say(", env_begin)]
     code = (
         HARNESS.replace("__ENV_CHANNELS__", env_state).replace("__ENV_POLL__", sensor_c[sensor_c.index("static void\nupdate_proximity_from_raw_locked("):sensor_c.index("void\nannibale_sensors_report(")]).replace("__SYSCTL_ALS__", sensor_c[sensor_c.index("static int\nsysctl_als_lux("):sensor_c.index("static int\nsysctl_prox_near(")]).replace("__SYSCTL_CCT__", sensor_c[sensor_c.index("static int\nsysctl_als_cct("):sensor_c.index("SYSCTL_PROC(_kern_annibale", sensor_c.index("static int\nsysctl_als_cct("))]).replace("__SENSORS_H__", sensor_abi).replace("__INTENTS_INC__", INTENTS_INC.read_text())
         .replace("__IPCRTR_INC__", IPCRTR_INC.read_text())
+        .replace("__GLINK_COMMANDS__", adsp[adsp.index("#define GLINK_QUEUE_SIZE"):adsp.index("#define APM_CMD_GET_SPF_STATE")])
+        .replace("__GLINK_READ__", adsp[adsp.index("static uint32_t glink_q_read32"):adsp.index("static bool glink_q_write")])
+        .replace("__GLINK_POLL__", adsp[adsp.index("#define GLINK_REASM_MAX"):adsp.index("static bool glink_init_queues")])
         .replace("__SCAN_FORBIDDEN__", extract_scan_forbidden(SCAN_INC.read_text()))
         .replace("__SSC_INC__", ssc_text)
         .replace("__ACCEL_IOCTL_CASE__", sensor_c[begin:end])

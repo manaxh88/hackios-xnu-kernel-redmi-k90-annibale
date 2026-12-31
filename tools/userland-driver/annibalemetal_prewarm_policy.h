@@ -8,6 +8,10 @@
 #define ANNIBALEMETAL_PREWARM_POLICY_H
 
 #include "annibalemetal_prewarm_store.h"
+#include <stddef.h>
+#ifdef __APPLE__
+#include <sys/attr.h>
+#endif
 
 #define RW_PREWARM_HIGH_WATER_DEFAULT   (128ULL << 20)
 #define RW_PREWARM_LOW_WATER_DEFAULT    (96ULL << 20)
@@ -199,18 +203,18 @@ rw_prewarm_quarantine_load(const char *root, const char *prog, const char *air_i
 			}
 		} else if (strncmp(p, "entry ", 6u) == 0) {
 			uint8_t d[RW_PREWARM_SHA_BYTES];
-			if (rw_prewarm_hex_decode(p + 6u, d)) {
-				(void)rw_prewarm_dlist_add_unique(&q->entries, d);
+			if (rw_prewarm_hex_decode(p + 6u, d) && !rw_prewarm_dlist_add_unique(&q->entries, d)) {
+				goto failed;
 			}
 		} else if (strncmp(p, "suspect ", 8u) == 0) {
 			uint8_t d[RW_PREWARM_SHA_BYTES];
-			if (rw_prewarm_hex_decode(p + 8u, d)) {
-				(void)rw_prewarm_dlist_add_unique(&q->suspects, d);
+			if (rw_prewarm_hex_decode(p + 8u, d) && !rw_prewarm_dlist_add_unique(&q->suspects, d)) {
+				goto failed;
 			}
 		} else if (strncmp(p, "library ", 8u) == 0) {
 			uint8_t d[RW_PREWARM_SHA_BYTES];
-			if (rw_prewarm_hex_decode(p + 8u, d)) {
-				(void)rw_prewarm_dlist_add_unique(&q->libraries, d);
+			if (rw_prewarm_hex_decode(p + 8u, d) && !rw_prewarm_dlist_add_unique(&q->libraries, d)) {
+				goto failed;
 			}
 		}
 		if (nl == NULL) {
@@ -220,6 +224,10 @@ rw_prewarm_quarantine_load(const char *root, const char *prog, const char *air_i
 	}
 	free(buf);
 	return true;
+failed:
+	free(buf);
+	rw_prewarm_quarantine_free(q);
+	return false;
 }
 
 static inline bool
@@ -408,8 +416,10 @@ rw_prewarm_recover(const char *root, const char *prog, const char *air_id,
 			have_entry = rw_prewarm_hex_decode(p + 6u, crashed_key);
 		} else if (strncmp(p, "blob ", 5u) == 0) {
 			uint8_t b[RW_PREWARM_SHA_BYTES];
-			if (rw_prewarm_hex_decode(p + 5u, b)) {
-				(void)rw_prewarm_dlist_add_unique(&crashed_blobs, b);
+			if (rw_prewarm_hex_decode(p + 5u, b) && !rw_prewarm_dlist_add_unique(&crashed_blobs, b)) {
+				free(buf);
+				rw_prewarm_dlist_free(&crashed_blobs);
+				return RW_RECOVER_FAILED;
 			}
 		}
 		if (nl == NULL) {
@@ -481,55 +491,141 @@ rw_prewarm_cmp_dir_desc(const void *a, const void *b)
 	return strcmp(da->key_hex, db->key_hex);
 }
 
+struct rw_prewarm_listing {
+	struct rw_prewarm_dir_entry *items;
+	size_t count, capacity;
+};
+
+static inline bool
+rw_prewarm_add_entry(struct rw_prewarm_listing *list, const char *name, time_t mtime)
+{
+	if (list->count == list->capacity) {
+		size_t capacity = list->capacity ? list->capacity * 2u : 64u;
+		if (capacity < list->capacity || capacity > SIZE_MAX / sizeof(*list->items)) {
+			return false;
+		}
+		void *items = realloc(list->items, capacity * sizeof(*list->items));
+		if (items == NULL) {
+			return false;
+		}
+		list->items = items;
+		list->capacity = capacity;
+	}
+	struct rw_prewarm_dir_entry *entry = &list->items[list->count++];
+	memcpy(entry->key_hex, name, sizeof(entry->key_hex));
+	entry->mtime = mtime;
+	return true;
+}
+
+#ifdef __APPLE__
+/* getattrlistbulk packs selected attributes in bit order, with the returned set first.
+ * The iPhone SDK exposes fsobj_type_t but omits the vtype enum (VREG is 1). */
+struct rw_prewarm_attrs {
+	uint32_t len;
+	attribute_set_t returned;
+	attrreference_t name;
+	fsobj_type_t type;
+	struct timespec modified;
+} __attribute__((packed, aligned(4)));
+
+static inline bool
+rw_prewarm_bulk_entries(int fd, struct rw_prewarm_listing *list)
+{
+	enum { capacity = 32768, regular_file = 1 };
+	const attrgroup_t fields = ATTR_BULK_REQUIRED | ATTR_CMN_OBJTYPE | ATTR_CMN_MODTIME;
+	struct attrlist query = { .bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = fields };
+	uint8_t *buf = malloc(capacity);
+	if (buf == NULL) {
+		return false;
+	}
+	bool done = false;
+	for (;;) {
+		int count = getattrlistbulk(fd, &query, buf, capacity, FSOPT_PACK_INVAL_ATTRS);
+		if (count <= 0 || (size_t)count > capacity / sizeof(struct rw_prewarm_attrs)) {
+			done = count == 0;
+			break;
+		}
+		size_t pos = 0;
+		for (int i = 0; i < count; i++) {
+			struct rw_prewarm_attrs attrs;
+			if (capacity - pos < sizeof(attrs)) {
+				goto out;
+			}
+			memcpy(&attrs, buf + pos, sizeof(attrs));
+			if (attrs.len < sizeof(attrs) || attrs.len > capacity - pos ||
+			    attrs.returned.commonattr != fields || attrs.name.attr_dataoffset < 0) {
+				goto out;
+			}
+			size_t offset = offsetof(struct rw_prewarm_attrs, name) + (size_t)attrs.name.attr_dataoffset;
+			if (offset < sizeof(attrs) || offset > attrs.len || attrs.name.attr_length > attrs.len - offset) {
+				goto out;
+			}
+			const char *key = (const char *)buf + pos + offset;
+			pos += attrs.len;
+			uint8_t digest[RW_PREWARM_SHA_BYTES];
+			if (attrs.type != regular_file || attrs.name.attr_length != RW_PREWARM_HEX_LEN ||
+			    key[RW_PREWARM_HEX_LEN - 1] || !rw_prewarm_hex_decode(key, digest)) {
+				continue;
+			}
+			if (!rw_prewarm_add_entry(list, key, attrs.modified.tv_sec)) {
+				goto out;
+			}
+		}
+	}
+out:
+	free(buf);
+	return done;
+}
+#endif
+
 static inline size_t
 rw_prewarm_list_entries(const char *root, const char *prog,
     struct rw_prewarm_dir_entry **out_items)
 {
 	*out_items = NULL;
-	char prog_safe[RW_PREWARM_PROG_MAX], dir_path[PATH_MAX];
+	char prog_safe[RW_PREWARM_PROG_MAX], path[PATH_MAX];
 	rw_prewarm_sanitize_prog(prog, prog_safe);
-	if (snprintf(dir_path, sizeof(dir_path), "%s/entries/%s", root, prog_safe) >=
-	    (int)sizeof(dir_path)) {
+	int len = snprintf(path, sizeof(path), "%s/entries/%s", root, prog_safe);
+	if (len < 0 || (size_t)len + 1 + RW_PREWARM_HEX_LEN > sizeof(path)) {
 		return 0;
 	}
-	DIR *dir = opendir(dir_path);
-	if (dir == NULL) {
-		return 0;
+	struct rw_prewarm_listing list = {0};
+	bool listed = false;
+#ifdef __APPLE__
+	/* Each lstat can put a background replay back on the I/O throttle queue. */
+	int fd = open(path, O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+	if (fd >= 0) {
+		listed = rw_prewarm_bulk_entries(fd, &list);
+		close(fd);
 	}
-	struct rw_prewarm_dir_entry *items = NULL;
-	size_t count = 0, cap = 0;
-	struct dirent *de;
-	while ((de = readdir(dir)) != NULL) {
-		uint8_t dummy[RW_PREWARM_SHA_BYTES];
-		if (!rw_prewarm_hex_decode(de->d_name, dummy)) {
-			continue;
+#endif
+	if (!listed) {
+		/* A failed batch may have advanced the directory offset. Start a fresh scan. */
+		DIR *dir = opendir(path);
+		if (dir == NULL) {
+			free(list.items);
+			return 0;
 		}
-		char fpath[PATH_MAX];
-		struct stat st;
-		if (snprintf(fpath, sizeof(fpath), "%s/%s", dir_path, de->d_name) >=
-		    (int)sizeof(fpath) || lstat(fpath, &st) != 0 || !S_ISREG(st.st_mode)) {
-			continue;
-		}
-		if (count == cap) {
-			size_t ncap = cap != 0 ? cap * 2u : 64u;
-			struct rw_prewarm_dir_entry *grown = (struct rw_prewarm_dir_entry *)realloc(
-			    items, ncap * sizeof(*grown));
-			if (grown == NULL) {
+		list.count = 0;
+		struct dirent *de;
+		while ((de = readdir(dir)) != NULL) {
+			uint8_t digest[RW_PREWARM_SHA_BYTES];
+			struct stat st;
+			if (!rw_prewarm_hex_decode(de->d_name, digest) ||
+			    fstatat(dirfd(dir), de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(st.st_mode)) {
+				continue;
+			}
+			if (!rw_prewarm_add_entry(&list, de->d_name, st.st_mtime)) {
 				break;
 			}
-			items = grown;
-			cap = ncap;
 		}
-		memcpy(items[count].key_hex, de->d_name, RW_PREWARM_HEX_LEN);
-		items[count].mtime = st.st_mtime;
-		count++;
+		closedir(dir);
 	}
-	closedir(dir);
-	if (count > 1u) {
-		qsort(items, count, sizeof(*items), rw_prewarm_cmp_dir_desc);
+	if (list.count > 1u) {
+		qsort(list.items, list.count, sizeof(*list.items), rw_prewarm_cmp_dir_desc);
 	}
-	*out_items = items;
-	return count;
+	*out_items = list.items;
+	return list.count;
 }
 
 /* ---- 3-stage bounded LRU storage pruner ---- */

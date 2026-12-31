@@ -9,8 +9,9 @@ static bool
 battery_wait(uint32_t interval_ms)
 {
 	static int chgr_was = -1;
-	bool charges = annibale_battery_external() && !battery_only;
-	uint64_t due = annibale_rest_deadline(interval_ms, interval_ms == SAMPLE_MS && !charges ? SAMPLE_REST_MS : interval_ms);
+	bool charges = annibale_battery_external() && !os_atomic_load(&battery_only, relaxed);
+	bool rest = interval_ms == SAMPLE_MS && !charges && os_atomic_load(&battery_power_capture, relaxed) <= 1;
+	uint64_t due = annibale_rest_deadline(interval_ms, rest ? SAMPLE_REST_MS : interval_ms);
 	delay_for_interval(SAMPLE_GAP_MS, NSEC_PER_MSEC);
 	for (;;) {
 		uint64_t until = due;
@@ -24,14 +25,14 @@ battery_wait(uint32_t interval_ms)
 			until = until < due ? until : due;
 		}
 		lck_mtx_lock(&pmic_glink_lock);
-		if (!pmic_glink_state.notified && !pmic_glink_state.chls_changed && mach_absolute_time() < until) {
+		if (!pmic_glink_state.notified && !pmic_glink_state.resample && mach_absolute_time() < until) {
 			(void)lck_mtx_sleep_deadline(&pmic_glink_lock, LCK_SLEEP_DEFAULT, (event_t)&pmic_glink_state.notified,
 			    THREAD_UNINT, until);
 		}
 		notified = pmic_glink_state.notified;
-		bool chls_changed = pmic_glink_state.chls_changed;
+		bool resample = pmic_glink_state.resample;
 		pmic_glink_state.notified = false;
-		pmic_glink_state.chls_changed = false;
+		pmic_glink_state.resample = false;
 		notices = pmic_glink_state.notices;
 		op = pmic_glink_state.notice_op;
 		id = pmic_glink_state.notice_id;
@@ -42,8 +43,7 @@ battery_wait(uint32_t interval_ms)
 			    value, notices);
 			return true;
 		}
-		if (chls_changed) {
-			printf("battery: SMC CHLS charge limit updated, sampling now\n");
+		if (resample) {
 			return true;
 		}
 		if (spmi_read_reg(&chgr_mod, CHGR_STATUS_1, &status)) {

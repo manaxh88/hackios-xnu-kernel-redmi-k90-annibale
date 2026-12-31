@@ -11,6 +11,7 @@ disposable APFS images created by mkapfs.py under programmable media faults:
   6. Real-volume apfs_wtx_discard_solo() round-trip with B-tree CoW rollback + clean next commit.
   7. Mid-apfs_w_write() data-block write EIO poisons dirty transaction instead of leaking extents.
   8. 2-slot IP bitmap ring (head == tail) multi-commit rotation + corrupt ring EIO fail-closed.
+  9. Repeated replacements in one transaction, reopened after a commit or a failed flush.
 """
 import os
 from pathlib import Path
@@ -446,6 +447,50 @@ static void test_two_slot_ip_ring_and_corrupt_ring(const uint8_t *seed, size_t s
 	free(fd.img);
 }
 
+/* A replacement can retire a vnode without committing the volume. All later replacements
+ * in the same transaction must preserve the last checkpoint until the new one is durable. */
+static void test_replace_batch(const uint8_t *seed, size_t sz, bool fail_flush) {
+	struct fault_dev fd;
+	struct apfs_nx nx;
+	struct apfs_vol vol;
+	struct apfs_wtx *w = NULL;
+	struct apfs_wnew file = { .mode = APFS_S_IFREG | 0644 };
+	const uint64_t dir = APFS_ROOT_DIR_INO_NUM;
+	uint64_t current = 0;
+	char payload[1260];
+
+	init_fdev(&fd, seed, sz);
+	struct apfs_dev dev = make_dev(&fd);
+	assert(apfs_nx_open(&nx, &dev) == 0 && apfs_vol_open(&nx, 0, &vol) == 0);
+	assert(apfs_wtx_attach(&vol, &w) == 0);
+	assert(apfs_w_create(w, dir, "target", 6, &file, &current) == 0);
+	assert(apfs_w_write(w, current, 0, "initial", 7) == 0);
+	assert(apfs_wtx_commit(w) == 0);
+	for (unsigned i = 0; i < 24; i++) {
+		uint64_t next = 0, replaced = 0;
+		bool gone = false;
+
+		memset(payload, 'A' + i, sizeof(payload));
+		assert(apfs_w_create(w, dir, "temp", 4, &file, &next) == 0);
+		assert(apfs_w_write(w, next, 0, payload, sizeof(payload)) == 0);
+		assert(apfs_w_rename(w, dir, "temp", 4, dir, "target", 6, 0, false, &replaced, &gone) == 0);
+		assert(gone && replaced == current);
+		current = next;
+	}
+	if (fail_flush) {
+		fd.fail_flush_on = fd.flush_calls + 1;
+	}
+	assert(apfs_wtx_commit(w) == (fail_flush ? EIO : 0));
+	apfs_wtx_detach(w);
+	apfs_nx_close(&nx);
+
+	assert(apfs_nx_open(&nx, &dev) == 0 && apfs_vol_open(&nx, 0, &vol) == 0);
+	verify_file_bytes(&vol, "target", fail_flush ? "initial" : payload, fail_flush ? 7 : sizeof(payload));
+	verify_absent(&vol, "temp");
+	apfs_nx_close(&nx);
+	free(fd.img);
+}
+
 int main(int argc, char **argv) {
 	assert(argc == 3);
 	size_t sz = 0, small_sz = 0;
@@ -456,6 +501,8 @@ int main(int argc, char **argv) {
 	test_real_enospc_and_recovery(small_seed, small_sz);
 	test_real_discard_solo_and_mid_write_eio(seed, sz);
 	test_two_slot_ip_ring_and_corrupt_ring(seed, sz);
+	test_replace_batch(seed, sz, false);
+	test_replace_batch(seed, sz, true);
 
 	free(seed);
 	free(small_seed);

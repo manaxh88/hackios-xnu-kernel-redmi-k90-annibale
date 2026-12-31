@@ -166,23 +166,11 @@ rw_pipe_present(struct rwa_device *device, const unsigned char key[CC_SHA256_DIG
 	return found;
 }
 
-/*
- * In-flight creation exclusion, between the prewarm replay thread and the real request path.
- * Whoever claims a key first builds it; the two sides treat a claim they find differently:
- *
- *   - the REPLAY thread waits in rw_pipe_inflight_enter for the request's build, then skips
- *     the key: the request's own build populates the cache without it.
- *   - the REQUEST thread never waits (rw_pipe_inflight_try_enter). The replay runs at
- *     QOS_CLASS_UTILITY and a condition variable passes no priority to the thread it waits
- *     for, so a render thread of backboardd or SpringBoard blocked behind one replayed build
- *     for 3 to 10 s during boot (kernel-12377 rounds s1b to s2a), where the same pipeline built
- *     on its own takes 0.3 to 4 ms. The request builds its own copy instead, at its own
- *     priority; rw_pipe_keep keeps the copy that arrives first and the other is destroyed when
- *     its last owner releases it.
- *
- * A builder whose build fails leaves the key anyway; a replay that then finds the cache still
- * empty moves on to the next record.
- */
+/* The calling build owns the registration until it publishes the result or
+ * fails. The background replay waits for an existing build and then moves on.
+ * A foreground request can build its own copy when the cache is still empty.
+ * Waiting for a background compiler stalled the render thread for 3 to 10 s
+ * at boot (kernel-12377 rounds s1b to s2a). rw_pipe_keep retains the first copy. */
 struct rw_pipe_inflight {
 	unsigned char key[CC_SHA256_DIGEST_LENGTH];
 	struct rwa_device *device;
@@ -193,20 +181,17 @@ static struct rw_pipe_inflight *rw_inflights;
 static pthread_mutex_t rw_inflight_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t rw_inflight_cond = PTHREAD_COND_INITIALIZER;
 
-/* True when the caller is the builder for this key; false when another thread's build of it
- * finished while the caller waited -- the caller must re-read the cache before building. */
+/* Only a successful caller links its stack record and must unlink it on exit. */
 static bool
-rw_pipe_inflight_enter(struct rwa_device *device, const unsigned char key[CC_SHA256_DIGEST_LENGTH])
+rw_pipe_inflight_enter(struct rw_pipe_inflight *claim, struct rwa_device *device,
+    const unsigned char key[CC_SHA256_DIGEST_LENGTH], bool wait)
 {
 	bool waited = false;
-
 	pthread_mutex_lock(&rw_inflight_lock);
 	for (;;) {
 		struct rw_pipe_inflight *e;
-
 		for (e = rw_inflights; e != NULL; e = e->next) {
-			if (e->device == device &&
-			    memcmp(e->key, key, CC_SHA256_DIGEST_LENGTH) == 0) {
+			if (e->device == device && memcmp(e->key, key, sizeof(e->key)) == 0) {
 				break;
 			}
 		}
@@ -214,19 +199,15 @@ rw_pipe_inflight_enter(struct rwa_device *device, const unsigned char key[CC_SHA
 			if (waited) {
 				break;
 			}
-			e = calloc(1, sizeof(*e));
-			if (e == NULL) {
-				/* out of memory degenerates to building unguarded, which is what
-				 * every build was before the exclusion existed */
-				pthread_mutex_unlock(&rw_inflight_lock);
-				return true;
-			}
-			memcpy(e->key, key, CC_SHA256_DIGEST_LENGTH);
-			e->device = device;
-			e->next = rw_inflights;
-			rw_inflights = e;
+			memcpy(claim->key, key, sizeof(claim->key));
+			claim->device = device;
+			claim->next = rw_inflights;
+			rw_inflights = claim;
 			pthread_mutex_unlock(&rw_inflight_lock);
 			return true;
+		}
+		if (!wait) {
+			break;
 		}
 		waited = true;
 		pthread_cond_wait(&rw_inflight_cond, &rw_inflight_lock);
@@ -235,47 +216,17 @@ rw_pipe_inflight_enter(struct rwa_device *device, const unsigned char key[CC_SHA
 	return false;
 }
 
-/* The request side: claims the key when nobody is building it and returns at once either way.
- * False means another thread holds the key (or the claim could not be allocated); the caller
- * builds without a claim and must not call rw_pipe_inflight_leave. */
-static bool
-rw_pipe_inflight_try_enter(struct rwa_device *device, const unsigned char key[CC_SHA256_DIGEST_LENGTH])
-{
-	struct rw_pipe_inflight *e;
-	bool claimed = false;
-
-	pthread_mutex_lock(&rw_inflight_lock);
-	for (e = rw_inflights; e != NULL; e = e->next) {
-		if (e->device == device && memcmp(e->key, key, CC_SHA256_DIGEST_LENGTH) == 0) {
-			break;
-		}
-	}
-	if (e == NULL && (e = calloc(1, sizeof(*e))) != NULL) {
-		memcpy(e->key, key, CC_SHA256_DIGEST_LENGTH);
-		e->device = device;
-		e->next = rw_inflights;
-		rw_inflights = e;
-		claimed = true;
-	}
-	pthread_mutex_unlock(&rw_inflight_lock);
-	return claimed;
-}
-
 static void
-rw_pipe_inflight_leave(struct rwa_device *device, const unsigned char key[CC_SHA256_DIGEST_LENGTH])
+rw_pipe_inflight_leave(struct rw_pipe_inflight *claim)
 {
 	pthread_mutex_lock(&rw_inflight_lock);
 	for (struct rw_pipe_inflight **at = &rw_inflights; *at != NULL; at = &(*at)->next) {
-		if ((*at)->device == device &&
-		    memcmp((*at)->key, key, CC_SHA256_DIGEST_LENGTH) == 0) {
-			struct rw_pipe_inflight *e = *at;
-
-			*at = e->next;
-			free(e);
+		if (*at == claim) {
+			*at = claim->next;
+			pthread_cond_broadcast(&rw_inflight_cond);
 			break;
 		}
 	}
-	pthread_cond_broadcast(&rw_inflight_cond);
 	pthread_mutex_unlock(&rw_inflight_lock);
 }
 

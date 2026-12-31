@@ -279,6 +279,17 @@ int main(void) {{
     rise_abs = 200000000ULL;
 
     mock_now = 100000000ULL;
+    // A new touch can arrive after the tick sampled its clock. Both domains use that tick's decision.
+    touch_at = mock_now + 35000;
+    bool active = perf_touch_active(mock_now, 300000000ULL);
+    assert(active && !perf_touch_active(touch_at + 300000000ULL, 300000000ULL));
+    for (unsigned d = 0; d < 2; d++) {{
+        assert(perf_want(d, 0, mock_now, true, 500, active, false, false, false) == perf_domain[d].boost);
+        assert(perf_domain[d].req_src_mask == REQ_SRC_TOUCH);
+    }}
+    touch_at = 0;
+    assert(!perf_touch_active(mock_now, 300000000ULL));
+
     // A lone first frame is not a run: no boost, no wakeup.
     annibale_perfctl_work_interval(6u, WORK_INTERVAL_TYPE_CA_RENDER_SERVER, mock_now, 0, mock_now + 500000000ULL);
     assert(wi_boost_until == 0);
@@ -301,7 +312,7 @@ int main(void) {{
     annibale_perfctl_work_interval(8u, WORK_INTERVAL_TYPE_CA_RENDER_SERVER, 100000000ULL, 109000000ULL, 112000000ULL);
     assert(wi_overrun_until == mock_now + wi_overrun_abs);
     assert(wakeups == 2); /* > 8 ms since first wake */
-    assert(perf_want(0, 100, mock_now, 300000000ULL, true, 500, true, true, false) == 3);
+    assert(perf_want(0, 100, mock_now, true, 500, false, true, true, false) == 3);
     // cpufreq_late=100: the same frame is in time; one past its deadline is late whatever the share.
     late_percent = 100; wi_overrun_until = 0;
     annibale_perfctl_work_interval(8u, WORK_INTERVAL_TYPE_CA_RENDER_SERVER, 100000000ULL, 109000000ULL, 112000000ULL);
@@ -310,7 +321,7 @@ int main(void) {{
     assert(wi_overrun_until == mock_now + wi_overrun_abs);
     late_percent = 75;
     // Thermal CUT_TENTHS (750) overrides overrun ceiling boost down to limit 0.
-    assert(perf_want(0, 100, mock_now, 300000000ULL, true, 760, true, true, false) == 0);
+    assert(perf_want(0, 100, mock_now, true, 760, true, true, true, false) == 0);
 
     // A frame not finished after cpufreq_rush percent of its time gets the rush clock, and gives it back when it is.
     perfctl_rush_init();
@@ -320,11 +331,11 @@ int main(void) {{
     mock_now = call_at;
     perfctl_rush((thread_call_param_t)0, NULL); perfctl_rush((thread_call_param_t)1, NULL);
     assert(wi_rush_until == mock_now + wi_max_boost_abs && rushes == 1);
-    assert(perf_want(0, 0, mock_now, 0, true, 500, false, false, true) == 2 && perf_domain[0].rushed &&
+    assert(perf_want(0, 0, mock_now, true, 500, false, false, false, true) == 2 && perf_domain[0].rushed &&
            perf_domain[0].rushed_at == mock_now);
     // When non-rush demand (overrun/load) already meets or exceeds rush_mhz, rush must not poison pd->rushed.
     perf_domain[0].now = 3;
-    assert(perf_want(0, 0, mock_now + 1000000ULL, 0, true, 500, false, true, true) == 3 && !perf_domain[0].rushed);
+    assert(perf_want(0, 0, mock_now + 1000000ULL, true, 500, false, false, true, true) == 3 && !perf_domain[0].rushed);
     perf_domain[0].now = 0;
     annibale_perfctl_work_interval(8u, WORK_INTERVAL_TYPE_CA_RENDER_SERVER, 1000000000ULL, mock_now, 1008000000ULL);
     assert(wi_rush_until == 0 && call_at == 0);

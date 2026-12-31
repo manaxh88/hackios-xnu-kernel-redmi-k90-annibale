@@ -43,7 +43,28 @@ HARNESS = r'''
 #include <sys/time.h>
 #include <unistd.h>
 
+static unsigned fail_growth;
+static void *test_realloc(void *old, size_t size) {
+    if (fail_growth && --fail_growth == 0) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    return realloc(old, size);
+}
+
+#define realloc test_realloc
 #include "annibalemetal_prewarm_store.h"
+#undef realloc
+#include <sys/attr.h>
+
+static int batches, fail_batch;
+static int test_getattrlistbulk(int fd, struct attrlist *request, void *buf, size_t cap, uint64_t flags) {
+    if (++batches == fail_batch) {
+        errno = EIO;
+        return -1;
+    }
+    return getattrlistbulk(fd, request, buf, cap, flags);
+}
 
 static unsigned entry_reads;
 static bool fail_entry_read;
@@ -55,7 +76,9 @@ static bool counted_read(const char *p, size_t max, uint8_t **out, size_t *len) 
     return rw_prewarm_read_file(p, max, out, len);
 }
 #define rw_prewarm_read_file counted_read
+#define getattrlistbulk test_getattrlistbulk
 #include "annibalemetal_prewarm_policy.h"
+#undef getattrlistbulk
 #undef rw_prewarm_read_file
 
 static volatile unsigned commit_in_flight;
@@ -199,6 +222,27 @@ static void test_dedup_roundtrip_and_corruption(const char *root) {
     snprintf(ep1, sizeof(ep1), "%s/entries/backboardd/%s", root, hex1);
     uint8_t *ebuf = NULL;
     size_t elen = 0;
+    /* A foreground build can finish before the replay thread sees the entry. */
+    struct stat before, after;
+    set_mtime(ep1, 100);
+    assert(stat(ep1, &before) == 0);
+    assert(rw_prewarm_entry_write(root, "backboardd", k1,
+        shared_v, sizeof(shared_v), "vs_main",
+        frag1, sizeof(frag1), "fs_main_1",
+        &shape1, sizeof(shape1), linked, 1));
+    assert(stat(ep1, &after) == 0 && after.st_ino == before.st_ino && after.st_mtime > 100);
+
+    /* Same name and length, different bytes. Keep the stale reader open across rename. */
+    int stale = open(ep1, O_RDWR);
+    assert(stale >= 0 && pwrite(stale, "x", 1, 0) == 1);
+    assert(rw_prewarm_entry_write(root, "backboardd", k1,
+        shared_v, sizeof(shared_v), "vs_main",
+        frag1, sizeof(frag1), "fs_main_1",
+        &shape1, sizeof(shape1), linked, 1));
+    char first;
+    assert(pread(stale, &first, 1, 0) == 1 && first == 'x');
+    assert(close(stale) == 0);
+    assert(stat(ep1, &after) == 0 && after.st_ino != before.st_ino);
     assert(rw_prewarm_read_file(ep1, RW_PREWARM_MAX_ENTRY, &ebuf, &elen));
 
     struct rw_prewarm_entry parsed;
@@ -616,6 +660,75 @@ static void test_yield_progress_and_stop(const char *root) {
     assert(unlink(sp) == 0);
 }
 
+static void test_incomplete_recovery(const char *root) {
+    struct rw_prewarm_quarantine q;
+    uint8_t entry[32] = {1}, suspect[32] = {2}, library[32] = {3};
+    rw_prewarm_quarantine_init(&q, "air");
+    assert(rw_prewarm_dlist_add_unique(&q.entries, entry));
+    assert(rw_prewarm_dlist_add_unique(&q.suspects, suspect));
+    assert(rw_prewarm_dlist_add_unique(&q.libraries, library));
+    assert(rw_prewarm_quarantine_save(root, "lists", &q));
+    rw_prewarm_quarantine_free(&q);
+    for (unsigned i = 1; i <= 3; ++i) {
+        fail_growth = i;
+        assert(rw_prewarm_recover(root, "lists", "air", &q) == RW_RECOVER_FAILED);
+        assert(!fail_growth);
+        rw_prewarm_quarantine_free(&q);
+    }
+    assert(rw_prewarm_recover(root, "lists", "air", &q) == RW_RECOVER_CLEAN);
+    assert(q.entries.count == 1 && q.suspects.count == 1 && q.libraries.count == 1);
+    rw_prewarm_quarantine_free(&q);
+
+    /* The seventeenth digest needs the first growth after the initial allocation. */
+    struct rw_prewarm_digest_list blobs = {0};
+    for (unsigned i = 0; i < 17; ++i) {
+        uint8_t digest[32] = {(uint8_t)i};
+        assert(rw_prewarm_dlist_add_unique(&blobs, digest));
+    }
+    assert(rw_prewarm_sentinel_write(root, "retry", "air", entry, &blobs));
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/state/retry.current", root);
+    for (unsigned i = 1; i <= 2; ++i) {
+        fail_growth = i;
+        assert(rw_prewarm_recover(root, "retry", "air", &q) == RW_RECOVER_FAILED);
+        assert(!fail_growth && file_exists(path));
+        rw_prewarm_quarantine_free(&q);
+    }
+    assert(rw_prewarm_recover(root, "retry", "air", &q) == RW_RECOVER_QUARANTINED);
+    assert(q.suspects.count == blobs.count && !file_exists(path));
+    rw_prewarm_quarantine_free(&q);
+    rw_prewarm_dlist_free(&blobs);
+}
+
+static void test_replay_listing(const char *root) {
+    assert(rw_prewarm_ensure_dirs(root, "replay"));
+    char name[PATH_MAX], link[PATH_MAX];
+    for (unsigned i = 0; i < 320; i++) {
+        snprintf(name, sizeof(name), "%s/entries/replay/%064x", root, i);
+        int fd = open(name, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        assert(fd >= 0 && close(fd) == 0);
+        set_mtime(name, 1000 + (i % 2));
+    }
+    snprintf(link, sizeof(link), "%s/entries/replay/%064x", root, 320);
+    assert(symlink(name, link) == 0);
+    snprintf(link, sizeof(link), "%s/entries/replay/%064x", root, 321);
+    assert(mkdir(link, 0700) == 0);
+
+    /* Fail after a full batch, when a retry using the same offset would miss entries. */
+    for (fail_batch = 0; fail_batch <= 2; fail_batch++) {
+        batches = 0;
+        struct rw_prewarm_dir_entry *entries = NULL;
+        assert(rw_prewarm_list_entries(root, "replay", &entries) == 320);
+        assert(fail_batch ? batches == fail_batch : batches >= 3);
+        for (unsigned i = 0; i < 320; i++) {
+            unsigned odd = i < 160;
+            snprintf(name, sizeof(name), "%064x", 2 * (i % 160) + odd);
+            assert(!strcmp(name, entries[i].key_hex) && entries[i].mtime == 1000 + odd);
+        }
+        free(entries);
+    }
+}
+
 static void test_stale_sentinel_temp(const char *root) {
     assert(rw_prewarm_ensure_dirs(root, "restart"));
     char old[PATH_MAX];
@@ -639,6 +752,8 @@ int main(int argc, char **argv) {
     snprintf(d3, sizeof(d3), "%s/prune", argv[1]);
     snprintf(d4, sizeof(d4), "%s/yield", argv[1]);
 
+    test_replay_listing(argv[1]);
+    test_incomplete_recovery(argv[1]);
     test_stale_sentinel_temp(argv[1]);
     test_sanitize_and_hex();
     test_dedup_roundtrip_and_corruption(d1);

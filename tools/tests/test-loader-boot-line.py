@@ -31,8 +31,10 @@ code = r'''
 #define PAGE_SIZE_MAX 0x4000
 #define NVRAM_BANK_SIZE 0x2000u
 static int allow_print;
-#define print(...) do { if (!allow_print) abort(); } while (0)
 #include <stdlib.h>
+static void print(const char *fmt, ...) { (void)fmt; if (!allow_print) abort(); }
+#include "efi.h"
+#include "device_identity.h"
 #define boot_args loader_args
 ''' + block(base, 'struct boot_video {', '#define MH_MAGIC_64') + r'''
 #undef boot_args
@@ -146,6 +148,10 @@ int main(void) {
         mock_nvram_bank[19] = (uint8_t)((ad >> 24) & 0xffu);
 
         allow_print = 1;
+        struct xnuloader_device_identity identity;
+        xnuloader_resolve_device_identity(0, NULL, &identity);
+        nvram_apply_annibale_serial(mock_nvram_bank, sizeof(mock_nvram_bank), &identity);
+        assert(strcmp(identity.serial_number, XNULOADER_FALLBACK_SERIAL) == 0);
         struct loader_args ba = {0};
         char *line = compose(&ba, "root_apfs=ufs_darwin", 1);
         assert(strstr(line, " nfc=1 syssleep=1") != NULL);
@@ -179,5 +185,5 @@ int main(void) {
 with tempfile.TemporaryDirectory() as tmp:
     binary = Path(tmp) / 'boot-line'
     subprocess.run(['clang', '-std=c11', '-Wall', '-Werror', '-fsanitize=address,undefined',
-                    '-x', 'c', '-', '-o', binary], input=code, text=True, check=True)
+                    f'-I{loader}', '-x', 'c', '-', '-o', binary], input=code, text=True, check=True)
     subprocess.run([binary], check=True)

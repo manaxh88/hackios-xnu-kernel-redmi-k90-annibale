@@ -33,6 +33,9 @@ HARNESS_C = r'''
 #include <stdio.h>
 #include <string.h>
 
+#include "efi.h"
+#include "device_identity.h"
+static void print(const char *fmt, ...) { (void)fmt; }
 #include "loader_04b_nvram_bootargs.inc"
 
 #define BANK_SIZE 0x2000u
@@ -88,6 +91,11 @@ static void test_chrp_extraction_and_corruption(void) {
         "StartupMute=1",
     };
     build_bank(bank, entries, 3, 1);
+    struct xnuloader_device_identity identity;
+    xnuloader_resolve_device_identity(0, NULL, &identity);
+    nvram_apply_annibale_serial(bank, sizeof(bank), &identity);
+    assert(strcmp(identity.serial_number, XNULOADER_FALLBACK_SERIAL) == 0);
+    assert(strcmp(identity.mlb_serial_number, XNULOADER_FALLBACK_MLB) == 0);
 
     size_t vlen = 0;
     const char *v = nvram_find_annibale_bootargs(bank, sizeof(bank), &vlen);
@@ -306,10 +314,18 @@ int main(void) {
 '''
 
 FREESTANDING_C = r'''
+#include "efi.h"
+#include "device_identity.h"
+void *memcpy(void *, const void *, size_t);
+void *memset(void *, int, size_t);
+void print(const char *, ...);
 #include "loader_04b_nvram_bootargs.inc"
 
 size_t loader_nvram_bootargs_entry(const uint8_t *img, size_t sz, char *cmd, size_t *len, size_t cap);
 size_t loader_nvram_bootargs_entry(const uint8_t *img, size_t sz, char *cmd, size_t *len, size_t cap) {
+    struct xnuloader_device_identity identity;
+    xnuloader_resolve_device_identity(0, NULL, &identity);
+    nvram_apply_annibale_serial(img, sz, &identity);
     return nvram_append_annibale_bootargs(img, sz, cmd, len, cap);
 }
 '''

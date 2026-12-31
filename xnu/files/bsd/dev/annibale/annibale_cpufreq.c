@@ -311,15 +311,23 @@ perf_push(uint32_t d, uint64_t now, bool overrun)
 	return pd->push;
 }
 
+/* Input may publish a newer sample while this tick reads the temperature sensors. */
+static bool
+perf_touch_active(uint64_t now, uint64_t window)
+{
+	uint64_t touched = os_atomic_load(&touch_at, relaxed);
+
+	return touched != 0 && (touched > now || now - touched < window);
+}
+
 /* The level the governor wants for domain d, given its busiest core's thousandths busy. */
 static uint32_t
-perf_want(uint32_t d, uint32_t busy, uint64_t now, uint64_t boost_abs, bool valid, int32_t t,
-    bool wi_boost, bool overrun_boost, bool rush)
+perf_want(uint32_t d, uint32_t busy, uint64_t now, bool valid, int32_t t,
+    bool touch_active, bool wi_boost, bool overrun_boost, bool rush)
 {
 	__typeof__(perf_domain[0]) *pd = &perf_domain[d];
 	uint32_t want = 0, khz = (uint32_t)((uint64_t)pd->mean_khz * busy / BUSY_TARGET);
 	uint32_t bcap, cap, cap_mask = 0, push = perf_push(d, now, overrun_boost);
-	uint64_t touched = os_atomic_load(&touch_at, relaxed);
 	uint64_t dt_abs = pd->eval_at != 0 && now > pd->eval_at ? now - pd->eval_at : 0;
 	uint64_t step_rise = rise_abs != 0 ? rise_abs : (uint64_t)RISE_MS * NSEC_PER_MSEC;
 	bool was_hot = pd->hot;
@@ -377,7 +385,6 @@ perf_want(uint32_t d, uint32_t busy, uint64_t now, uint64_t boost_abs, bool vali
 		return cap;
 	}
 	uint32_t src_mask = 0u;
-	bool touch_active = touched != 0 && now - touched < boost_abs;
 	while (want < pd->ceiling && pd->khz[want] < khz) {
 		want++;
 	}
@@ -527,15 +534,15 @@ governor_thread(void *arg __unused, wait_result_t wr __unused)
 		bool overrun_boost = now < os_atomic_load(&wi_overrun_until, relaxed) || ui_q >= 2;
 		bool fingerprint = now < os_atomic_load(&fp_work_until, relaxed);
 		bool rush = now < os_atomic_load(&wi_rush_until, relaxed) || fingerprint;
-		uint64_t touched = os_atomic_load(&touch_at, relaxed);
-		uint32_t boosts = (touched != 0 && now - touched < boost_abs ? 1 : 0) |
-		    (wi_boost ? 2 : 0) | (overrun_boost || rush ? 4 : 0) | (fingerprint ? 8 : 0);
 
 		/* Sample all three TSENS groups on the same `now` and publish the read-only thermal snapshot. */
 		for (unsigned g = 0; g < TSENS_GROUPS; g++) {
 			(void)tsens_scan_group(g, now, &samples[g], g < PERF_DOMAINS ? per[g] : NULL);
 		}
 		thermal_snapshot_publish(now, samples);
+		bool touch_active = perf_touch_active(now, boost_abs);
+		uint32_t boosts = (touch_active ? 1 : 0) | (wi_boost ? 2 : 0) |
+		    (overrun_boost || rush ? 4 : 0) | (fingerprint ? 8 : 0);
 
 		/* Update per-domain thermal stats, accounting, and desired targets before any SCMI traffic. */
 		for (uint32_t d = 0; d < PERF_DOMAINS; d++) {
@@ -586,7 +593,7 @@ governor_thread(void *arg __unused, wait_result_t wr __unused)
 			if (!governing) {
 				continue;
 			}
-			want = perf_want(d, busy[d], now, boost_abs, valid, t, wi_boost, overrun_boost, rush);
+			want = perf_want(d, busy[d], now, valid, t, touch_active, wi_boost, overrun_boost, rush);
 			want = park_level(d, want, pd->cap, now);
 			pd->target = want;
 			protective[d] = (pd->accepted_valid && pd->now > pd->cap) ||

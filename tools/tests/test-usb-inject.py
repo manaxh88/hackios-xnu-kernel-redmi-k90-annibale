@@ -347,6 +347,12 @@ int main(int argc, char **argv) {{
             )
             empty = work / "empty"
             empty.mkdir()
+            empty.chmod(0o755)
+            # mkapfs derives the volume UUID from the output basename.
+            reference = work / "root.apfs"
+            run = assemble.run
+            run([sys.executable, assemble.U / "tools/apfs/mkapfs.py", "-z", "-o", reference, f"test={empty}"],
+                stdout=subprocess.DEVNULL)
             manifest = {
                 "requires_factory_wifi_mac": False,
                 "files": {"payload/loader-shell.img": assemble.localfiles.sha256(b"shell")},
@@ -356,7 +362,7 @@ int main(int argc, char **argv) {{
                 "ios": {"dmg_bytes": dict.fromkeys(assemble.DMGS, 1), "kernelcache_bytes": 2},
                 "expected": {
                     "tree_sha256": assemble.localfiles.tree_digest(empty),
-                    "root_sha256": assemble.localfiles.sha256(b"root"),
+                    "root_sha256": assemble.digest(reference),
                     "boot_sha256": assemble.localfiles.sha256(b"boot-usb"),
                     "firmware_sha256": {},
                 },
@@ -366,13 +372,15 @@ int main(int argc, char **argv) {{
 
             def fake_run(cmd, **kw):
                 seen_cmds.append([str(c) for c in cmd])
-                if any(str(c).endswith("mkapfs.py") for c in cmd):
-                    Path(cmd[cmd.index("-o") + 1]).write_bytes(b"root")
-                elif any(str(c).endswith("usb_inject.py") for c in cmd):
+                if any(str(c).endswith("usb_inject.py") for c in cmd):
                     Path(cmd[cmd.index("-o") + 1]).write_bytes(b"injected-kernel")
+                else:
+                    return run(cmd, **kw)
 
             def fake_seal(root, payload, image, address=None, kernel_path=None, header_version=None):
                 self.assertEqual(header_version, 1)
+                self.assertEqual(assemble.digest(root), assemble.digest(reference))
+                self.assertEqual(kernel_path.read_bytes(), b"injected-kernel")
                 seen_kernels.append(kernel_path)
                 image.write_bytes(b"boot-usb")
 

@@ -114,18 +114,18 @@ rw_harvest_open(void)
 	}
 	rw_harvest_keys = calloc(RW_PREWARM_MAX_ENTRIES_PER_PROG, sizeof(*rw_harvest_keys));
 	rw_touched_keys = calloc(RW_PREWARM_MAX_ENTRIES_PER_PROG, sizeof(*rw_touched_keys));
-	if (rw_harvest_keys == NULL || rw_touched_keys == NULL) {
-		free(rw_harvest_keys);
-		free(rw_touched_keys);
-		rw_harvest_keys = NULL;
-		rw_touched_keys = NULL;
-		rw_harvest_off = true;
-		return;
+	if (rw_harvest_keys != NULL && rw_touched_keys != NULL) {
+		(void)rw_prewarm_sync_cache_key(root, rw_prewarm_air_id, rw_prewarm_drv_id);
+		if (rw_prewarm_quarantine_load(root, prog, rw_prewarm_air_id, &rw_harvest_quarantine, NULL)) {
+			rw_prewarm_remove_legacy_harvest(root, prog);
+			return;
+		}
 	}
-	(void)rw_prewarm_sync_cache_key(root, rw_prewarm_air_id, rw_prewarm_drv_id);
-	(void)rw_prewarm_quarantine_load(root, prog, rw_prewarm_air_id,
-	    &rw_harvest_quarantine, NULL);
-	rw_prewarm_remove_legacy_harvest(root, prog);
+	free(rw_harvest_keys);
+	free(rw_touched_keys);
+	rw_harvest_keys = NULL;
+	rw_touched_keys = NULL;
+	rw_harvest_off = true;
 }
 
 /* Refresh an active entry's mtime once per boot so Stage 3 LRU keeps hot pipelines. */
@@ -448,6 +448,7 @@ rw_prewarm_thread(void *arg)
 
 		struct rw_prewarm_digest_list entry_blobs = { 0 };
 		if (!rw_prewarm_entry_collect_blobs(&e, &entry_blobs)) {
+			rw_prewarm_dlist_free(&entry_blobs);
 			rw_prewarm_entry_free(&e);
 			bad++;
 			continue;
@@ -509,57 +510,58 @@ rw_prewarm_thread(void *arg)
 			bad++;
 			goto next_entry;
 		}
-		/* The foreground may have populated the cache during I/O. */
-		if (rw_pipe_present(job->device, key)) {
-			cached++;
-			goto next_entry;
-		}
-		if (!rw_pipe_inflight_enter(job->device, key)) {
+		struct rw_pipe_inflight claim;
+		if (!rw_pipe_inflight_enter(&claim, job->device, key, true)) {
 			theirs++;
 			goto next_entry;
 		}
-
-		/* Clean-exit gate + fail-closed sentinel write before invoking the compiler. */
-		pthread_mutex_lock(&rw_prewarm_exit_lock);
-		if (__atomic_load_n(&rw_prewarm_stopping, __ATOMIC_ACQUIRE) != 0) {
-			pthread_mutex_unlock(&rw_prewarm_exit_lock);
-			rw_pipe_inflight_leave(job->device, key);
-			stopped = true;
-			goto next_entry;
-		}
-		if (!rw_prewarm_sentinel_write(root, prog, air_id, key, &entry_blobs)) {
-			pthread_mutex_unlock(&rw_prewarm_exit_lock);
-			rw_pipe_inflight_leave(job->device, key);
-			rw_print("prewarm: cannot write crash sentinel; stopping prewarm\n");
-			stopped = true;
-			goto next_entry;
-		}
-		rw_prewarm_in_compile = true;
-		pthread_mutex_unlock(&rw_prewarm_exit_lock);
-
 		{
 			struct rwa_render_info info = { 0 };
 			char why[256] = { 0 };
 			struct rwa_render *render = NULL;
-			const void *vair = e.vair_len != 0 ? e.vair : NULL;
-			const void *fair = e.fair_len != 0 ? e.fair : NULL;
+			@try {
+				/* The foreground may have finished during I/O or just before registration. */
+				if (rw_pipe_present(job->device, key)) {
+					cached++;
+					goto next_entry;
+				}
+				/* Clean-exit gate + fail-closed sentinel write before invoking the compiler. */
+				pthread_mutex_lock(&rw_prewarm_exit_lock);
+				if (__atomic_load_n(&rw_prewarm_stopping, __ATOMIC_ACQUIRE) != 0) {
+					pthread_mutex_unlock(&rw_prewarm_exit_lock);
+					stopped = true;
+					goto next_entry;
+				}
+				if (!rw_prewarm_sentinel_write(root, prog, air_id, key, &entry_blobs)) {
+					pthread_mutex_unlock(&rw_prewarm_exit_lock);
+					rw_print("prewarm: cannot write crash sentinel; stopping prewarm\n");
+					stopped = true;
+					goto next_entry;
+				}
+				rw_prewarm_in_compile = true;
+				pthread_mutex_unlock(&rw_prewarm_exit_lock);
 
-			if (e.num_linked != 0 && mesa.render_create_linked == NULL) {
-				snprintf(why, sizeof(why),
-				    "the compiler library has no linked creation");
-			} else {
-				render = mesa.render_create_linked != NULL
-				    ? mesa.render_create_linked(job->device, vair, e.vair_len,
-					  e.vname, fair, e.fair_len, e.fname,
-					  linked, e.num_linked, &shape, &info, why, sizeof(why))
-				    : mesa.render_create(job->device, vair, e.vair_len, e.vname,
-					  fair, e.fair_len, e.fname, &shape, &info,
-					  why, sizeof(why));
+				const void *vair = e.vair_len != 0 ? e.vair : NULL;
+				const void *fair = e.fair_len != 0 ? e.fair : NULL;
+
+				if (e.num_linked != 0 && mesa.render_create_linked == NULL) {
+					snprintf(why, sizeof(why),
+					    "the compiler library has no linked creation");
+				} else {
+					render = mesa.render_create_linked != NULL
+					    ? mesa.render_create_linked(job->device, vair, e.vair_len,
+						  e.vname, fair, e.fair_len, e.fname,
+						  linked, e.num_linked, &shape, &info, why, sizeof(why))
+					    : mesa.render_create(job->device, vair, e.vair_len, e.vname,
+						  fair, e.fair_len, e.fname, &shape, &info,
+						  why, sizeof(why));
+				}
+				if (render != NULL) {
+					rw_pipe_keep(job->device, key, render, &info);
+				}
+			} @finally {
+				rw_pipe_inflight_leave(&claim);
 			}
-			if (render != NULL) {
-				rw_pipe_keep(job->device, key, render, &info);
-			}
-			rw_pipe_inflight_leave(job->device, key);
 
 			pthread_mutex_lock(&rw_prewarm_exit_lock);
 			bool cleared = rw_prewarm_sentinel_clear(root, prog);

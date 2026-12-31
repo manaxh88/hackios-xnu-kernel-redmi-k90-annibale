@@ -915,11 +915,11 @@ ssc_send_config(uint32_t node, uint32_t port, unsigned sensor, const struct ssc_
 enum ssc_request { SSC_LOOKUP, SSC_CONFIG, SSC_STOP };
 
 /*
- * The motion sensors report 130 times a second together, whatever rate is asked for (60 Hz is the lowest the
- * accelerometer runs at), and each report wakes a processor. What they are for is the interface: which way up the
- * phone is held. They rest while the panel is off, and so does the light sensor, by which the panel is lit. The
- * proximity sensor, which has the ADSP look 76 times a second, follows iOS's wish: in a call that is on with the
- * panel off, too.
+ * The sensor processor may run motion streams faster than the requested rate.
+ * Stop those streams with the panel to avoid waking the application processor
+ * for orientation updates while the display is off. Ambient light and color
+ * temperature follow the panel too. Proximity follows the iOS request so it
+ * can stay active during a call with the display off.
  */
 static void
 ssc_follow_demand(void)

@@ -57,11 +57,7 @@
 #define MCA_NOTIFY_OTG_CP_CONFIG        10u
 #define MCA_NOTIFY_SBU_LPD              11u
 
-/*
- * Wave 2 K90 empirical telemetry (12377-w2a): 250 ms hit 4 late-reply timeouts
- * paired 1:1 with bad_seq (e.g. 0x20004 IBUS); 500 ms stays bounded < 1 s while
- * eliminating spurious late-reply drops.
- */
+/* The response deadline starts when the transport returns from sending. */
 #define MCA_TXN_TIMEOUT_NS      (500ULL * NSEC_PER_MSEC)
 #define MCA_RECENT_NS           (12ULL * NSEC_PER_SEC)
 
@@ -166,7 +162,7 @@ static struct {
 	struct mca_pdo_table pdos;
 	int      (*tx_fn)(const void *data, uint32_t len);
 	bool     notified;      /* a notification came since the battery thread last looked */
-	bool     chls_changed;  /* AppleSMC 'CHLS' updated; wake battery_wait immediately */
+	bool     resample;      /* A policy or capture change can arrive before battery_wait sleeps. */
 	uint32_t notices;
 	uint32_t notice_op, notice_id;
 	int32_t  notice_value;
@@ -585,8 +581,8 @@ mca_hv_request_safe_locked(void)
 
 /*
  * Send one MCA request and wait for its seq- and generation-matched response.
- * Registers pending BEFORE unlocking for tx_fn(), because adsp_pmic_glink_tx()
- * polls glink_poll_rx() synchronously before returning.
+ * Publish pending before dropping the lock. An interrupt can deliver the
+ * reply before tx_fn returns, and done must be visible before sleeping.
  */
 static enum mca_txn_status
 pmic_glink_mca_txn(uint32_t opcode, uint32_t property, const void *buf, uint32_t buf_len)

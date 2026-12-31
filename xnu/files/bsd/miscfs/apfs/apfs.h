@@ -230,6 +230,7 @@ struct apfs_node {
 	 */
 	struct apfs_inode  an_ino;
 	bool               an_orphan;   /* unlinked while open: reaped at vnop_inactive */
+	bool               an_gone;     /* the last link and inode were removed with no open file */
 	uint64_t           an_wseq;     /* the commit its last change goes out with (apfs_wcommits) */
 	/*
 	 * A symbolic link's target, read once: every path through the link asks for it again
