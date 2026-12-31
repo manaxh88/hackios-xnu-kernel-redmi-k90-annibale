@@ -191,7 +191,7 @@ static void test_bgra_and_l10r_programming(void) {
         assert(flip_rd(q + FLIP_QSEED3_PHASE_INIT_Y_V) == 0u);
         assert(flip_rd(q + FLIP_QSEED3_PHASE_INIT_UV_H) == 0u);
         assert(flip_rd(q + FLIP_QSEED3_PHASE_INIT_UV_V) == 0u);
-        assert(flip_rd(q + FLIP_QSEED3_PRELOAD) == 0x02040204u);
+        assert(flip_rd(q + FLIP_QSEED3_PRELOAD) == 0x02080208u);
         assert(flip_rd(q + FLIP_QSEED3_SRC_SIZE_Y_RGB_A) == exp_src_sz);
         assert(flip_rd(q + FLIP_QSEED3_DST_SIZE) == exp_dst_sz);
         assert(flip_rd(q + FLIP_QSEED3_OP_MODE) == 0xa0034401u);
